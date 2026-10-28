@@ -18,7 +18,7 @@ Supports any agent that speaks [ACP](https://agentclientprotocol.com/) over stdi
 
 ## Terminal reply delivery (opt in)
 
-Set `BUZZ_ACP_AUTO_REPLY_TEXT=1` to let the bridge publish completed final
+Set `BUZZ_ACP_AUTO_REPLY_TEXT=true` to let the bridge publish completed final
 assistant text when the turn has no accepted tool reply. The bridge uses the
 trigger's canonical channel/thread and notifies its author. The default is off,
 so existing agent delivery policies are unchanged until enabled per service.
