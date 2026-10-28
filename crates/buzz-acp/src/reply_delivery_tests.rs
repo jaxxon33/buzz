@@ -80,7 +80,7 @@ async fn publish(
     if data.reject {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({"accepted":false,"message":"restricted fixture"})),
+            Json(json!({"error":"restricted fixture"})),
         )
             .into_response();
     }
@@ -280,6 +280,8 @@ async fn lost_ack_and_rejected_send_keep_one_exact_event() {
         .join(".buzz-reply-outbox")
         .join(format!("{}.json", route.request_id));
     let pending: Event = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let error = rest.submit_event(&pending).await.unwrap_err();
+    assert!(error.to_string().contains("restricted fixture"));
     server.data.lock().unwrap().reject = false;
     server.data.lock().unwrap().lose_ack = true;
     assert!(run(&mut client, &rest, &route, dir.path()).await.is_ok());

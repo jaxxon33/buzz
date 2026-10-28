@@ -309,6 +309,13 @@ async fn bounded_rejection_reason(mut response: reqwest::Response) -> String {
                 value
                     .get("message")
                     .and_then(Value::as_str)
+                    .or_else(|| value.get("error").and_then(Value::as_str))
+                    .or_else(|| {
+                        value
+                            .get("error")
+                            .and_then(|e| e.get("message"))
+                            .and_then(Value::as_str)
+                    })
                     .map(str::to_string)
             })
             .unwrap_or_else(|| "no structured relay rejection message".to_string())
