@@ -35,6 +35,7 @@ use acp::{AcpClient, EnvVar, McpServer};
 use anyhow::{ensure, Context, Result};
 use buzz_core::kind::{
     KIND_MEMBER_ADDED_NOTIFICATION, KIND_MEMBER_REMOVED_NOTIFICATION, KIND_STREAM_MESSAGE,
+    KIND_STREAM_MESSAGE_EDIT,
 };
 use buzz_core::observer::{
     decrypt_observer_payload, encrypt_observer_payload, OBSERVER_FRAME_TELEMETRY,
@@ -5172,25 +5173,40 @@ fn is_auth_error(error: &acp::AcpError) -> bool {
 
 /// Thread placement for a batch's terminal failure notice.
 ///
-/// Ordinary events keep their own thread tags. An edit follows its verified
-/// original message (`edit`): into the original's thread when it is a reply,
-/// otherwise as a reply to the original itself — the edited message may be
-/// far up the channel, so a top-level notice would be detached from the
-/// request. An unverified original is never claimed as a thread root: if it
-/// is itself a thread reply, the relay rejects the notice for mismatched
-/// ancestry and the user sees nothing. Such a notice posts at top level.
+/// A threaded event posts into its thread. A top-level non-edit event gets the
+/// notice as a direct reply to that event so retries (which can finish minutes
+/// later) never orphan the error as a stray top-level post. An edit follows
+/// its verified original message (`edit`): into the original's thread when it
+/// is a reply, otherwise as a reply to the original itself — the edited
+/// message may be far up the channel, so a top-level notice would be detached
+/// from the request. An edit whose original cannot be verified is never
+/// claimed as a thread root (nor is the edit event itself): if the original is
+/// itself a thread reply, the relay rejects the notice for mismatched ancestry
+/// and the user sees nothing. Such a notice posts at top level.
 fn failure_notice_thread_tags(
     last: &queue::BatchEvent,
     edit: Option<&queue::ResolvedEdit>,
 ) -> ThreadTags {
     let tags = queue::routing_thread_tags(&last.event, edit);
+    if tags.root_event_id.is_some() {
+        return tags;
+    }
+    let is_edit = u32::from(last.event.kind.as_u16()) == KIND_STREAM_MESSAGE_EDIT;
     match (queue::edit_target_id(&last.event), edit) {
-        (Some(target), Some(_)) if tags.root_event_id.is_none() => ThreadTags {
+        (Some(target), Some(_)) => ThreadTags {
             root_event_id: Some(target.clone()),
             parent_event_id: Some(target),
             mentioned_pubkeys: tags.mentioned_pubkeys,
         },
-        _ => tags,
+        _ if is_edit => tags,
+        _ => {
+            let id = last.event.id.to_hex();
+            ThreadTags {
+                root_event_id: Some(id.clone()),
+                parent_event_id: Some(id),
+                mentioned_pubkeys: tags.mentioned_pubkeys,
+            }
+        }
     }
 }
 
@@ -13115,6 +13131,41 @@ mod error_outcome_emission_tests {
         assert_eq!(threading.root_event_id, None);
         assert_eq!(threading.parent_event_id, None);
         assert!(!notice_references(&notice, &target));
+        assert!(!notice_references(&notice, &edit.id.to_hex()));
+    }
+
+    /// A terminal failure for a top-level message replies directly to that
+    /// message instead of posting a stray top-level notice.
+    #[tokio::test]
+    async fn failure_notice_for_top_level_message_replies_to_trigger() {
+        let trigger = crate::edit_routing::test_support::message(None);
+        let trigger_id = trigger.id.to_hex();
+        let (notice, _, _) = capture_model_not_found_notice(trigger, None).await;
+        notice.verify().unwrap();
+        let threading = queue::parse_thread_tags(&notice);
+        assert_eq!(threading.root_event_id, Some(trigger_id.clone()));
+        assert_eq!(threading.parent_event_id, Some(trigger_id.clone()));
+        let e_tags: Vec<Vec<String>> = notice
+            .tags
+            .iter()
+            .filter(|t| t.as_slice().first().map(String::as_str) == Some("e"))
+            .map(|t| t.as_slice().to_vec())
+            .collect();
+        assert_eq!(e_tags, vec![vec!["e", &trigger_id, "", "reply"]]);
+    }
+
+    /// A malformed kind:40003 edit lacking a valid target `e` tag must not
+    /// claim the edit event itself as a thread root.
+    #[tokio::test]
+    async fn failure_notice_for_malformed_edit_claims_no_root() {
+        let keys = Keys::generate();
+        let edit = EventBuilder::new(Kind::Custom(KIND_STREAM_MESSAGE_EDIT as u16), "edited")
+            .sign_with_keys(&keys)
+            .unwrap();
+        let (notice, _, _) = capture_model_not_found_notice(edit.clone(), None).await;
+        let threading = queue::parse_thread_tags(&notice);
+        assert_eq!(threading.root_event_id, None);
+        assert_eq!(threading.parent_event_id, None);
         assert!(!notice_references(&notice, &edit.id.to_hex()));
     }
 
