@@ -5370,6 +5370,14 @@ fn handle_prompt_result(
                     to apply the new configuration, then re-send your request."
                     .to_string();
                 spawn_failure_notice(rest_client, &batch, content);
+            } else if matches!(
+                &result.outcome,
+                PromptOutcome::Error(acp::AcpError::ProviderQuotaExhausted { .. })
+            ) {
+                // Immediate retries cannot replenish provider quota. Report
+                // the failed turn without replaying a potentially partial job.
+                let content = "⚠️ I couldn't finish the last request because the provider's usage quota is exhausted. Re-send once it replenishes.".to_string();
+                spawn_failure_notice(rest_client, &batch, content);
             } else if matches!(&result.outcome, PromptOutcome::Error(e) if is_auth_error(e)) {
                 // Auth errors are non-retryable: the token won't self-repair
                 // between retries, so requeueing only wastes attempt slots and
@@ -5425,6 +5433,7 @@ fn handle_prompt_result(
 
     let outcome_label = match &result.outcome {
         PromptOutcome::Ok(_) => "ok",
+        PromptOutcome::Error(acp::AcpError::ProviderQuotaExhausted { .. }) => "quota_exhausted",
         PromptOutcome::Error(_) => "error",
         PromptOutcome::ProjectContextIndeterminate(_) => "project_context_indeterminate",
         PromptOutcome::Timeout(TimeoutKind::Idle) => "idle_timeout",
@@ -5604,7 +5613,8 @@ fn handle_prompt_result(
                     | acp::AcpError::Protocol(_)
             );
             let error_code = match &e {
-                acp::AcpError::AgentError { code, .. } => Some(*code),
+                acp::AcpError::AgentError { code, .. }
+                | acp::AcpError::ProviderQuotaExhausted { code } => Some(*code),
                 _ => None,
             };
             if is_transport_error {
@@ -13036,6 +13046,22 @@ mod error_outcome_emission_tests {
         edit: Option<queue::ResolvedEdit>,
         lookup: serde_json::Value,
     ) -> (nostr::Event, relay::RestClient, uuid::Uuid) {
+        let raw_error = r#"llm model not found: (gpt-6-astra) 404 Not Found: {"error_code":"NOT_FOUND","message":"'gpt-6-astra' does not exist."}"#;
+        let error = AcpError::AgentError {
+            code: -32002,
+            message: raw_error.to_string(),
+        };
+        capture_terminal_failure_notice(event, edit, lookup, error, "error", -32002).await
+    }
+
+    async fn capture_terminal_failure_notice(
+        event: nostr::Event,
+        edit: Option<queue::ResolvedEdit>,
+        lookup: serde_json::Value,
+        error: AcpError,
+        expected_outcome: &str,
+        expected_code: i64,
+    ) -> (nostr::Event, relay::RestClient, uuid::Uuid) {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -13059,12 +13085,7 @@ mod error_outcome_emission_tests {
             cancel_reason: None,
         };
 
-        let raw_error = r#"llm model not found: (gpt-6-astra) 404 Not Found: {"error_code":"NOT_FOUND","message":"'gpt-6-astra' does not exist."}"#;
-        let model_error = AcpError::AgentError {
-            code: -32002,
-            message: raw_error.to_string(),
-        };
-        let expected_error = model_error.to_string();
+        let expected_error = error.to_string();
         let observer = ObserverHandle::in_process();
 
         let agent = dummy_agent(0).await;
@@ -13098,7 +13119,7 @@ mod error_outcome_emission_tests {
             agent,
             source: PromptSource::Channel(scope::SessionScope::Conversation { channel_id }),
             turn_id: "test-turn-id".to_string(),
-            outcome: PromptOutcome::Error(model_error),
+            outcome: PromptOutcome::Error(error),
             batch: Some(batch),
         };
         handle_prompt_result(
@@ -13116,17 +13137,8 @@ mod error_outcome_emission_tests {
             &mut tokio::time::Instant::now(),
         );
 
-        // The batch must not be requeued: pending_channels returns 0.
-        assert_eq!(
-            queue.pending_channels(),
-            0,
-            "model-not-found must stop immediately — batch must not be requeued"
-        );
-        assert_eq!(
-            queue.queued_event_count(channel_id),
-            0,
-            "model-not-found must stop immediately — no events should be pending"
-        );
+        assert_eq!(queue.pending_channels(), 0);
+        assert_eq!(queue.queued_event_count(channel_id), 0);
 
         assert!(
             pool.agents_mut()[0].is_some(),
@@ -13139,7 +13151,8 @@ mod error_outcome_emission_tests {
             .filter(|event| event.kind == "turn_error")
             .collect();
         assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].payload["code"], -32002);
+        assert_eq!(errors[0].payload["outcome"], expected_outcome);
+        assert_eq!(errors[0].payload["code"], expected_code);
         assert_eq!(errors[0].payload["error"], expected_error);
 
         // Capture the real signed notice sent by handle_prompt_result, without a live relay.
@@ -13188,6 +13201,27 @@ mod error_outcome_emission_tests {
         .await
         .expect("failure notice must be posted on the first failure");
         (notice, rest, channel_id)
+    }
+
+    #[tokio::test]
+    async fn provider_quota_emits_a_distinct_outcome_and_stops_retrying() {
+        let root = "aa".repeat(32);
+        let event = crate::edit_routing::test_support::message(Some(&root));
+        let (notice, rest, _) = capture_terminal_failure_notice(
+            event,
+            None,
+            serde_json::json!([]),
+            AcpError::ProviderQuotaExhausted { code: -32603 },
+            "quota_exhausted",
+            -32603,
+        )
+        .await;
+        notice.verify().unwrap();
+        assert_eq!(notice.pubkey, rest.keys.public_key());
+        assert_eq!(queue::parse_thread_tags(&notice).root_event_id, Some(root));
+        assert!(notice
+            .content
+            .contains("provider's usage quota is exhausted"));
     }
 
     #[tokio::test]

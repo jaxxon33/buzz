@@ -3607,10 +3607,10 @@ pub async fn run_prompt_task(
         }
         Err(e) => {
             tracing::error!(target: "pool::prompt", "session_prompt error: {e}");
-            // AgentError means the agent caught a problem before mutating
-            // session state (e.g. bad LLM response). The session is healthy —
-            // don't invalidate it. Other errors may have corrupted state.
-            if !matches!(e, AcpError::AgentError { .. }) {
+            let quota_exhausted = matches!(e, AcpError::ProviderQuotaExhausted { .. });
+            // Adapter-reported errors leave the session usable. Transport
+            // and protocol errors may have corrupted it.
+            if !quota_exhausted && !matches!(e, AcpError::AgentError { .. }) {
                 agent.state.invalidate(&source);
             }
             let usage = agent.acp.take_turn_usage();
@@ -3629,7 +3629,13 @@ pub async fn run_prompt_task(
                 agent,
                 source,
                 PromptOutcome::Error(e),
-                requeue_batch_if_queue(&ctx, batch),
+                // Keep the source for the terminal quota notice, even when
+                // deduplication is configured to drop failed work.
+                if quota_exhausted {
+                    batch
+                } else {
+                    requeue_batch_if_queue(&ctx, batch)
+                },
             );
         }
     }
