@@ -115,14 +115,21 @@ pub enum AcpError {
 
     #[error("Agent reported error (code {code}): {message}")]
     AgentError { code: i64, message: String },
+
+    #[error("Provider usage quota exhausted")]
+    ProviderQuotaExhausted { code: i64 },
 }
 
-/// Build an [`AcpError::AgentError`] from a JSON-RPC error object,
-/// preserving the numeric code. When the `message` field is missing or
-/// non-string, fall back to the full JSON object so provider-specific
-/// detail (e.g. a `data` field) is not lost.
+/// Decode the adapter's JSON-RPC error before reducing it to a display message.
 fn agent_error_from_json(error: &serde_json::Value) -> AcpError {
     let code = error.get("code").and_then(|c| c.as_i64()).unwrap_or(-32000);
+    // codex-acp 1.10.0 wraps the app-server's usage-limit error in a generic
+    // JSON-RPC Internal error. The structured cause distinguishes it from a
+    // transient throttle, a context limit, and an unrelated internal error.
+    if code == -32603 && error["data"]["codexErrorInfo"] == "usageLimitExceeded" {
+        return AcpError::ProviderQuotaExhausted { code };
+    }
+
     let message = match error.get("message").and_then(|m| m.as_str()) {
         Some(m) => m.to_string(),
         None => error.to_string(),
@@ -5033,6 +5040,52 @@ sleep 1"#,
                 assert_eq!(message, "auth denied");
             }
             other => panic!("expected AgentError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn codex_adapter_usage_limit_is_distinct_from_other_failures() {
+        for (code, data, exhausted) in [
+            (
+                -32603,
+                serde_json::json!({"codexErrorInfo": "usageLimitExceeded"}),
+                true,
+            ),
+            (
+                -32603,
+                serde_json::json!({"codexErrorInfo": "rateLimitExceeded"}),
+                false,
+            ),
+            (
+                -32603,
+                serde_json::json!({"codexErrorInfo": "unauthorized"}),
+                false,
+            ),
+            (
+                -32603,
+                serde_json::json!({"codexErrorInfo": "contextWindowExceeded"}),
+                false,
+            ),
+            (
+                -32603,
+                serde_json::json!({"message": "rate-limited: quota exceeded"}),
+                false,
+            ),
+            (-32603, serde_json::Value::Null, false),
+            (
+                -32602,
+                serde_json::json!({"codexErrorInfo": "usageLimitExceeded"}),
+                false,
+            ),
+        ] {
+            let error =
+                serde_json::json!({"code": code, "message": "Internal error", "data": data});
+            let outcome = super::agent_error_from_json(&error);
+            assert_eq!(
+                matches!(outcome, AcpError::ProviderQuotaExhausted { code: -32603 }),
+                exhausted,
+                "{error}"
+            );
         }
     }
 
