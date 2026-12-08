@@ -5613,8 +5613,8 @@ fn handle_prompt_result(
                     | acp::AcpError::Protocol(_)
             );
             let error_code = match &e {
-                acp::AcpError::AgentError { code, .. }
-                | acp::AcpError::ProviderQuotaExhausted { code } => Some(*code),
+                acp::AcpError::AgentError { code, .. } => Some(*code),
+                acp::AcpError::ProviderQuotaExhausted { code, .. } => *code,
                 _ => None,
             };
             if is_transport_error {
@@ -13051,7 +13051,7 @@ mod error_outcome_emission_tests {
             code: -32002,
             message: raw_error.to_string(),
         };
-        capture_terminal_failure_notice(event, edit, lookup, error, "error", -32002).await
+        capture_terminal_failure_notice(event, edit, lookup, error, "error", Some(-32002)).await
     }
 
     async fn capture_terminal_failure_notice(
@@ -13060,7 +13060,7 @@ mod error_outcome_emission_tests {
         lookup: serde_json::Value,
         error: AcpError,
         expected_outcome: &str,
-        expected_code: i64,
+        expected_code: Option<i64>,
     ) -> (nostr::Event, relay::RestClient, uuid::Uuid) {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -13152,7 +13152,10 @@ mod error_outcome_emission_tests {
             .collect();
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].payload["outcome"], expected_outcome);
-        assert_eq!(errors[0].payload["code"], expected_code);
+        match expected_code {
+            Some(code) => assert_eq!(errors[0].payload["code"], code),
+            None => assert!(errors[0].payload.get("code").is_none()),
+        }
         assert_eq!(errors[0].payload["error"], expected_error);
 
         // Capture the real signed notice sent by handle_prompt_result, without a live relay.
@@ -13211,9 +13214,37 @@ mod error_outcome_emission_tests {
             event,
             None,
             serde_json::json!([]),
-            AcpError::ProviderQuotaExhausted { code: -32603 },
+            AcpError::ProviderQuotaExhausted {
+                code: Some(-32603),
+                detail: None,
+            },
             "quota_exhausted",
-            -32603,
+            Some(-32603),
+        )
+        .await;
+        notice.verify().unwrap();
+        assert_eq!(notice.pubkey, rest.keys.public_key());
+        assert_eq!(queue::parse_thread_tags(&notice).root_event_id, Some(root));
+        assert!(notice
+            .content
+            .contains("provider's usage quota is exhausted"));
+    }
+
+    #[tokio::test]
+    async fn antigravity_provider_quota_posts_threaded_notice_without_rpc_code() {
+        let root = "bb".repeat(32);
+        let event = crate::edit_routing::test_support::message(Some(&root));
+        let detail = "Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 4h37m11s.";
+        let (notice, rest, _) = capture_terminal_failure_notice(
+            event,
+            None,
+            serde_json::json!([]),
+            AcpError::ProviderQuotaExhausted {
+                code: None,
+                detail: Some(detail.to_string()),
+            },
+            "quota_exhausted",
+            None,
         )
         .await;
         notice.verify().unwrap();
