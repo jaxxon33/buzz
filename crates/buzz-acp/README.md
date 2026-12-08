@@ -16,6 +16,30 @@ Buzz Relay ──WS──→ buzz-acp ──stdio──→ Your Agent
 
 Supports any agent that speaks [ACP](https://agentclientprotocol.com/) over stdio: **goose**, **codex** (via [codex-acp](https://github.com/agentclientprotocol/codex-acp)), and **claude code** (via [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp)).
 
+## Terminal reply delivery (opt in)
+
+Set `BUZZ_ACP_AUTO_REPLY_TEXT=true` to let the bridge publish completed final
+assistant text when the turn has no accepted tool reply. The bridge uses the
+trigger's canonical channel/thread and notifies its author. The default is off,
+so existing agent delivery policies are unchanged until enabled per service.
+
+The bridge checks signed relay readback before falling back, requires acceptance
+or exact-event readback, and keeps unresolved signed events in
+`.buzz-reply-outbox/` under the agent working directory. A retry reuses the same
+event, and a request marker prevents duplicate publication after a restart.
+Do not delete unresolved outbox records to retry: they are the delivery journal.
+
+Empty output gets one additional prompt; another empty completion becomes a
+visible delivery failure. Truncated/cancelled output is never published as a
+completed answer. With `buzz-agent`, this mode disables the older advisory reply
+reminders. The agent also recovers complete leaked `<tool_call>` / `<function=>`
+blocks through normal tool dispatch, and uses reasoning fields only when actual
+content and native tool calls are absent. Malformed or partial tool markup fails
+instead of running a partial batch.
+
+Canary this setting per agent before enabling it broadly. Relay HTTP rejection
+logs include event kind/id and a bounded reason, without authentication headers.
+
 ## Prerequisites
 
 - A running Buzz relay (`just relay` starts Docker services automatically, or use a hosted instance)

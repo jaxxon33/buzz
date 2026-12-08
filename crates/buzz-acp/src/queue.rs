@@ -1755,7 +1755,7 @@ fn turn_is_human_facing(
 /// Agent↔agent turns may nest (intentional for agent coordination):
 ///   - in a thread → the triggering event id, so the reply stays in the thread
 ///   - top-level   → `None`, leaving the destination to the agent
-fn resolve_reply_anchor(
+pub(crate) fn resolve_reply_anchor(
     sender_pubkey: &str,
     thread_tags: &ThreadTags,
     triggering_event_id: &str,

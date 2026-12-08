@@ -916,6 +916,7 @@ pub struct PromptContext {
     pub context_message_limit: u32,
     /// Max turns per session before proactive rotation. 0 = disabled.
     pub max_turns_per_session: u32,
+    pub auto_reply_text: bool,
     /// Permission mode to apply after session creation. `Default` = skip.
     pub permission_mode: PermissionMode,
     /// Agent identity — used to derive the NIP-AE conversation key at
@@ -1115,6 +1116,34 @@ impl AgentPool {
     /// Whether any agent is currently idle (sitting in its slot).
     pub fn any_idle(&self) -> bool {
         self.agents.iter().any(|slot| slot.is_some())
+    }
+
+    /// Answer agent-initiated traffic on every idle worker.
+    ///
+    /// See [`AcpClient::service_idle`]. A worker whose pipe fails here is
+    /// dropped from its slot so maintenance refill respawns it, the same
+    /// recovery an in-turn failure gets.
+    pub async fn service_idle_agents(&mut self) {
+        for slot in self.agents.iter_mut() {
+            let Some(agent) = slot.as_mut() else {
+                continue;
+            };
+            match agent.acp.service_idle().await {
+                Ok(0) => {}
+                Ok(handled) => tracing::debug!(
+                    agent = agent.index,
+                    handled,
+                    "serviced agent traffic between turns"
+                ),
+                Err(e) => {
+                    tracing::warn!(
+                        agent = agent.index,
+                        "idle agent failed between turns: {e} — dropping for refill"
+                    );
+                    *slot = None;
+                }
+            }
+        }
     }
 
     /// Confirm that pending work for `scope` successfully claimed a worker.
@@ -3018,6 +3047,7 @@ pub async fn run_prompt_task(
     // failed or cancelled first turn must not make its retry assume that the
     // provider retained any of that thread's context.
     let mut pending_hydrated_thread_roots = HashSet::new();
+    let mut automatic_reply_route = None;
     let prompt_sections: Vec<String> = if let Some(text) = prompt_text {
         // Heartbeats create their session before this point, so a Goose method-not-found
         // probe has already selected the correct framing for this process.
@@ -3104,6 +3134,34 @@ pub async fn run_prompt_task(
 
         let profile_lookup =
             fetch_prompt_profile_lookup(b, conversation_context.as_ref(), &ctx.rest_client).await;
+        if ctx.auto_reply_text {
+            if let Some(last) = b.events.last() {
+                let tags = last.routing_thread_tags();
+                let anchor = if is_dm {
+                    None
+                } else {
+                    crate::queue::resolve_reply_anchor(
+                        &last.event.pubkey.to_hex(),
+                        &tags,
+                        &last.routing_event_id(),
+                        profile_lookup.as_ref(),
+                    )
+                };
+                let thread = anchor.and_then(|parent| {
+                    let root = tags.root_event_id.as_deref().unwrap_or(&parent);
+                    Some(buzz_sdk::ThreadRef {
+                        root_event_id: nostr::EventId::from_hex(root).ok()?,
+                        parent_event_id: nostr::EventId::from_hex(&parent).ok()?,
+                    })
+                });
+                automatic_reply_route = Some(crate::reply_delivery::ReplyRoute {
+                    channel: b.channel_id,
+                    request_id: last.routing_event_id(),
+                    recipient: last.event.pubkey.to_hex(),
+                    thread,
+                });
+            }
+        }
         prompt_routing.record_trigger_anchor(crate::queue::reply_anchor_is_trigger(
             b,
             is_dm,
@@ -3224,22 +3282,18 @@ pub async fn run_prompt_task(
             // Heartbeat / non-cancellable path.
             tokio::select! {
                 biased;
-                result = agent.acp.session_prompt_blocks_with_idle_timeout(
-                    &session_id,
-                    &prompt_blocks,
-                    ctx.idle_timeout,
-                    ctx.max_turn_duration,
+                result = crate::reply_delivery::prompt(
+                    &mut agent.acp, &session_id, &prompt_blocks, ctx.idle_timeout,
+                    ctx.max_turn_duration, &ctx.rest_client, automatic_reply_route.as_ref(), &ctx.cwd,
                 ) => result,
             }
         }
         Some(rx) => {
             tokio::select! {
                 biased;
-                result = agent.acp.session_prompt_blocks_with_idle_timeout(
-                    &session_id,
-                    &prompt_blocks,
-                    ctx.idle_timeout,
-                    ctx.max_turn_duration,
+                result = crate::reply_delivery::prompt(
+                    &mut agent.acp, &session_id, &prompt_blocks, ctx.idle_timeout,
+                    ctx.max_turn_duration, &ctx.rest_client, automatic_reply_route.as_ref(), &ctx.cwd,
                 ) => result,
                 mode = rx => {
                     let control_signal = mode.unwrap_or(ControlSignal::Cancel);
@@ -3330,6 +3384,15 @@ pub async fn run_prompt_task(
                             }
                         }
                     } else {
+                        if automatic_reply_route.is_some() {
+                            // ACP may have ended, but baseline/readback/publication
+                            // is still cancellable. No confirmed delivery yet.
+                            agent.state.invalidate(&source);
+                            let retry_batch = requeue_cancelled_batch(&ctx, control_signal, batch);
+                            send_prompt_result(&result_tx, &turn_id, agent, source, PromptOutcome::Cancelled, retry_batch);
+                            return;
+                        }
+
                         // Race 1 resolution: turn completed naturally before cancel
                         // could fire. last_prompt_id is None — cleared by
                         // session_prompt_with_idle_timeout() on success. The prompt
@@ -3607,10 +3670,10 @@ pub async fn run_prompt_task(
         }
         Err(e) => {
             tracing::error!(target: "pool::prompt", "session_prompt error: {e}");
-            // AgentError means the agent caught a problem before mutating
-            // session state (e.g. bad LLM response). The session is healthy —
-            // don't invalidate it. Other errors may have corrupted state.
-            if !matches!(e, AcpError::AgentError { .. }) {
+            let quota_exhausted = matches!(e, AcpError::ProviderQuotaExhausted { .. });
+            // Adapter-reported errors leave the session usable. Transport
+            // and protocol errors may have corrupted it.
+            if !quota_exhausted && !matches!(e, AcpError::AgentError { .. }) {
                 agent.state.invalidate(&source);
             }
             let usage = agent.acp.take_turn_usage();
@@ -3629,7 +3692,13 @@ pub async fn run_prompt_task(
                 agent,
                 source,
                 PromptOutcome::Error(e),
-                requeue_batch_if_queue(&ctx, batch),
+                // Keep the source for the terminal quota notice, even when
+                // deduplication is configured to drop failed work.
+                if quota_exhausted {
+                    batch
+                } else {
+                    requeue_batch_if_queue(&ctx, batch)
+                },
             );
         }
     }
@@ -10477,6 +10546,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
             ),
             context_message_limit: 0,
             max_turns_per_session: 0,
+            auto_reply_text: false,
             permission_mode: PermissionMode::Default,
             agent_keys: agent_keys.clone(),
             agent_owner_pubkey: owner_pubkey,

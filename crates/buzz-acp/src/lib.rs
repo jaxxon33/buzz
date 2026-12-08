@@ -18,6 +18,7 @@ mod prompt_project;
 mod queue;
 mod recovery_wake;
 mod relay;
+mod reply_delivery;
 mod run_task;
 mod runtime;
 use runtime::{AgentRuntime, PoolStartup, SessionMode};
@@ -35,6 +36,7 @@ use acp::{AcpClient, EnvVar, McpServer};
 use anyhow::{ensure, Context, Result};
 use buzz_core::kind::{
     KIND_MEMBER_ADDED_NOTIFICATION, KIND_MEMBER_REMOVED_NOTIFICATION, KIND_STREAM_MESSAGE,
+    KIND_STREAM_MESSAGE_EDIT,
 };
 use buzz_core::observer::{
     decrypt_observer_payload, encrypt_observer_payload, OBSERVER_FRAME_TELEMETRY,
@@ -70,6 +72,9 @@ use uuid::Uuid;
 fn is_subcommand(name: &str) -> bool {
     std::env::args().nth(1).map(|a| a == name).unwrap_or(false)
 }
+
+/// How often idle workers are checked for traffic sent between turns.
+const IDLE_SERVICE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Timeout for lightweight helper subcommands (spawn + initialize + model/method probes).
 const MODELS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -3226,7 +3231,15 @@ async fn run_harness(
         Wake(u32, Result<AgentPool, String>),
         HoldDeadline,
         Recovery(recovery_wake::RecoveryWake),
+        /// Time to answer traffic idle workers sent between turns.
+        IdleService,
     }
+
+    // Idle workers are otherwise unread between turns; see
+    // `AcpClient::service_idle`. Delay (not Burst) so a slow pass never
+    // triggers a catch-up storm.
+    let mut idle_service_tick = tokio::time::interval(IDLE_SERVICE_INTERVAL);
+    idle_service_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         // Whether buffered work is waiting on a lazy pool. Also gates the
@@ -3334,6 +3347,7 @@ async fn run_harness(
         // Borrow result_rx and join_set simultaneously via split-borrow helper.
         pool.retain_held_scopes(|scope| queue.has_pending_scope(scope));
         let hold_deadline = pool.next_hold_deadline(pool::HOLD_BUSY_OWNER_TIMEOUT);
+        let idle_service_due = pool_ready && pool.any_idle();
         let pool_event: Option<PoolEvent> = {
             let (result_rx, join_set) = pool.rx_and_join_set();
             tokio::select! {
@@ -3385,6 +3399,9 @@ async fn run_harness(
                 } => None,
                 _ = pool::AgentPool::wait_for_hold_deadline(hold_deadline), if pool_ready => {
                     Some(PoolEvent::HoldDeadline)
+                },
+                _ = idle_service_tick.tick(), if idle_service_due => {
+                    Some(PoolEvent::IdleService)
                 },
                 Some(Err(error)) = wake_tasks.join_next(), if !wake_tasks.is_empty() => {
                     if let Some(attempt) = pool_lifecycle.waking_attempt() {
@@ -4259,6 +4276,9 @@ async fn run_harness(
                         );
                     }
                 }
+            }
+            Some(PoolEvent::IdleService) => {
+                pool.service_idle_agents().await;
             }
             Some(PoolEvent::HoldDeadline) => {
                 // A held thread must make progress even when every unrelated
@@ -5173,25 +5193,40 @@ fn is_auth_error(error: &acp::AcpError) -> bool {
 
 /// Thread placement for a batch's terminal failure notice.
 ///
-/// Ordinary events keep their own thread tags. An edit follows its verified
-/// original message (`edit`): into the original's thread when it is a reply,
-/// otherwise as a reply to the original itself — the edited message may be
-/// far up the channel, so a top-level notice would be detached from the
-/// request. An unverified original is never claimed as a thread root: if it
-/// is itself a thread reply, the relay rejects the notice for mismatched
-/// ancestry and the user sees nothing. Such a notice posts at top level.
+/// A threaded event posts into its thread. A top-level non-edit event gets the
+/// notice as a direct reply to that event so retries (which can finish minutes
+/// later) never orphan the error as a stray top-level post. An edit follows
+/// its verified original message (`edit`): into the original's thread when it
+/// is a reply, otherwise as a reply to the original itself — the edited
+/// message may be far up the channel, so a top-level notice would be detached
+/// from the request. An edit whose original cannot be verified is never
+/// claimed as a thread root (nor is the edit event itself): if the original is
+/// itself a thread reply, the relay rejects the notice for mismatched ancestry
+/// and the user sees nothing. Such a notice posts at top level.
 fn failure_notice_thread_tags(
     last: &queue::BatchEvent,
     edit: Option<&queue::ResolvedEdit>,
 ) -> ThreadTags {
     let tags = queue::routing_thread_tags(&last.event, edit);
+    if tags.root_event_id.is_some() {
+        return tags;
+    }
+    let is_edit = u32::from(last.event.kind.as_u16()) == KIND_STREAM_MESSAGE_EDIT;
     match (queue::edit_target_id(&last.event), edit) {
-        (Some(target), Some(_)) if tags.root_event_id.is_none() => ThreadTags {
+        (Some(target), Some(_)) => ThreadTags {
             root_event_id: Some(target.clone()),
             parent_event_id: Some(target),
             mentioned_pubkeys: tags.mentioned_pubkeys,
         },
-        _ => tags,
+        _ if is_edit => tags,
+        _ => {
+            let id = last.event.id.to_hex();
+            ThreadTags {
+                root_event_id: Some(id.clone()),
+                parent_event_id: Some(id),
+                mentioned_pubkeys: tags.mentioned_pubkeys,
+            }
+        }
     }
 }
 
@@ -5370,6 +5405,22 @@ fn handle_prompt_result(
                     to apply the new configuration, then re-send your request."
                     .to_string();
                 spawn_failure_notice(rest_client, &batch, content);
+            } else if matches!(
+                &result.outcome,
+                PromptOutcome::Error(acp::AcpError::ProviderQuotaExhausted { .. })
+            ) {
+                // Immediate retries cannot replenish provider quota. Report
+                // the failed turn without replaying a potentially partial job.
+                let content = "⚠️ I couldn't finish the last request because the provider's usage quota is exhausted. Re-send once it replenishes.".to_string();
+                spawn_failure_notice(rest_client, &batch, content);
+            } else if matches!(
+                &result.outcome,
+                PromptOutcome::Error(acp::AcpError::ReplyDelivery(_))
+            ) {
+                // Empty was already retried once inside the cancellation-aware
+                // turn. Never rerun tools/model merely to retry publication.
+                spawn_failure_notice(rest_client, &batch,
+                    "⚠️ I couldn't confirm delivery of a reply. The turn was not marked successful; please retry or contact the agent owner.".to_string());
             } else if matches!(&result.outcome, PromptOutcome::Error(e) if is_auth_error(e)) {
                 // Auth errors are non-retryable: the token won't self-repair
                 // between retries, so requeueing only wastes attempt slots and
@@ -5425,6 +5476,7 @@ fn handle_prompt_result(
 
     let outcome_label = match &result.outcome {
         PromptOutcome::Ok(_) => "ok",
+        PromptOutcome::Error(acp::AcpError::ProviderQuotaExhausted { .. }) => "quota_exhausted",
         PromptOutcome::Error(_) => "error",
         PromptOutcome::ProjectContextIndeterminate(_) => "project_context_indeterminate",
         PromptOutcome::Timeout(TimeoutKind::Idle) => "idle_timeout",
@@ -5604,7 +5656,8 @@ fn handle_prompt_result(
                     | acp::AcpError::Protocol(_)
             );
             let error_code = match &e {
-                acp::AcpError::AgentError { code, .. } => Some(*code),
+                acp::AcpError::AgentError { code, .. }
+                | acp::AcpError::ProviderQuotaExhausted { code } => Some(*code),
                 _ => None,
             };
             if is_transport_error {
@@ -10129,6 +10182,7 @@ mod build_mcp_servers_tests {
             config_path: std::path::PathBuf::from("./buzz-acp.toml"),
             context_message_limit: 12,
             max_turns_per_session: 0,
+            auto_reply_text: false,
             presence_enabled: true,
             typing_enabled: true,
             memory_enabled: false,
@@ -11266,6 +11320,7 @@ mod error_outcome_emission_tests {
             config_path: std::path::PathBuf::from("./buzz-acp.toml"),
             context_message_limit: 12,
             max_turns_per_session: 0,
+            auto_reply_text: false,
             presence_enabled: true,
             typing_enabled: true,
             memory_enabled: false,
@@ -13036,6 +13091,22 @@ mod error_outcome_emission_tests {
         edit: Option<queue::ResolvedEdit>,
         lookup: serde_json::Value,
     ) -> (nostr::Event, relay::RestClient, uuid::Uuid) {
+        let raw_error = r#"llm model not found: (gpt-6-astra) 404 Not Found: {"error_code":"NOT_FOUND","message":"'gpt-6-astra' does not exist."}"#;
+        let error = AcpError::AgentError {
+            code: -32002,
+            message: raw_error.to_string(),
+        };
+        capture_terminal_failure_notice(event, edit, lookup, error, "error", -32002).await
+    }
+
+    async fn capture_terminal_failure_notice(
+        event: nostr::Event,
+        edit: Option<queue::ResolvedEdit>,
+        lookup: serde_json::Value,
+        error: AcpError,
+        expected_outcome: &str,
+        expected_code: i64,
+    ) -> (nostr::Event, relay::RestClient, uuid::Uuid) {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -13059,12 +13130,7 @@ mod error_outcome_emission_tests {
             cancel_reason: None,
         };
 
-        let raw_error = r#"llm model not found: (gpt-6-astra) 404 Not Found: {"error_code":"NOT_FOUND","message":"'gpt-6-astra' does not exist."}"#;
-        let model_error = AcpError::AgentError {
-            code: -32002,
-            message: raw_error.to_string(),
-        };
-        let expected_error = model_error.to_string();
+        let expected_error = error.to_string();
         let observer = ObserverHandle::in_process();
 
         let agent = dummy_agent(0).await;
@@ -13098,7 +13164,7 @@ mod error_outcome_emission_tests {
             agent,
             source: PromptSource::Channel(scope::SessionScope::Conversation { channel_id }),
             turn_id: "test-turn-id".to_string(),
-            outcome: PromptOutcome::Error(model_error),
+            outcome: PromptOutcome::Error(error),
             batch: Some(batch),
         };
         handle_prompt_result(
@@ -13116,17 +13182,8 @@ mod error_outcome_emission_tests {
             &mut tokio::time::Instant::now(),
         );
 
-        // The batch must not be requeued: pending_channels returns 0.
-        assert_eq!(
-            queue.pending_channels(),
-            0,
-            "model-not-found must stop immediately — batch must not be requeued"
-        );
-        assert_eq!(
-            queue.queued_event_count(channel_id),
-            0,
-            "model-not-found must stop immediately — no events should be pending"
-        );
+        assert_eq!(queue.pending_channels(), 0);
+        assert_eq!(queue.queued_event_count(channel_id), 0);
 
         assert!(
             pool.agents_mut()[0].is_some(),
@@ -13139,7 +13196,8 @@ mod error_outcome_emission_tests {
             .filter(|event| event.kind == "turn_error")
             .collect();
         assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].payload["code"], -32002);
+        assert_eq!(errors[0].payload["outcome"], expected_outcome);
+        assert_eq!(errors[0].payload["code"], expected_code);
         assert_eq!(errors[0].payload["error"], expected_error);
 
         // Capture the real signed notice sent by handle_prompt_result, without a live relay.
@@ -13188,6 +13246,27 @@ mod error_outcome_emission_tests {
         .await
         .expect("failure notice must be posted on the first failure");
         (notice, rest, channel_id)
+    }
+
+    #[tokio::test]
+    async fn provider_quota_emits_a_distinct_outcome_and_stops_retrying() {
+        let root = "aa".repeat(32);
+        let event = crate::edit_routing::test_support::message(Some(&root));
+        let (notice, rest, _) = capture_terminal_failure_notice(
+            event,
+            None,
+            serde_json::json!([]),
+            AcpError::ProviderQuotaExhausted { code: -32603 },
+            "quota_exhausted",
+            -32603,
+        )
+        .await;
+        notice.verify().unwrap();
+        assert_eq!(notice.pubkey, rest.keys.public_key());
+        assert_eq!(queue::parse_thread_tags(&notice).root_event_id, Some(root));
+        assert!(notice
+            .content
+            .contains("provider's usage quota is exhausted"));
     }
 
     #[tokio::test]
@@ -13289,6 +13368,41 @@ mod error_outcome_emission_tests {
         assert_eq!(threading.root_event_id, None);
         assert_eq!(threading.parent_event_id, None);
         assert!(!notice_references(&notice, &target));
+        assert!(!notice_references(&notice, &edit.id.to_hex()));
+    }
+
+    /// A terminal failure for a top-level message replies directly to that
+    /// message instead of posting a stray top-level notice.
+    #[tokio::test]
+    async fn failure_notice_for_top_level_message_replies_to_trigger() {
+        let trigger = crate::edit_routing::test_support::message(None);
+        let trigger_id = trigger.id.to_hex();
+        let (notice, _, _) = capture_model_not_found_notice(trigger, None).await;
+        notice.verify().unwrap();
+        let threading = queue::parse_thread_tags(&notice);
+        assert_eq!(threading.root_event_id, Some(trigger_id.clone()));
+        assert_eq!(threading.parent_event_id, Some(trigger_id.clone()));
+        let e_tags: Vec<Vec<String>> = notice
+            .tags
+            .iter()
+            .filter(|t| t.as_slice().first().map(String::as_str) == Some("e"))
+            .map(|t| t.as_slice().to_vec())
+            .collect();
+        assert_eq!(e_tags, vec![vec!["e", &trigger_id, "", "reply"]]);
+    }
+
+    /// A malformed kind:40003 edit lacking a valid target `e` tag must not
+    /// claim the edit event itself as a thread root.
+    #[tokio::test]
+    async fn failure_notice_for_malformed_edit_claims_no_root() {
+        let keys = Keys::generate();
+        let edit = EventBuilder::new(Kind::Custom(KIND_STREAM_MESSAGE_EDIT as u16), "edited")
+            .sign_with_keys(&keys)
+            .unwrap();
+        let (notice, _, _) = capture_model_not_found_notice(edit.clone(), None).await;
+        let threading = queue::parse_thread_tags(&notice);
+        assert_eq!(threading.root_event_id, None);
+        assert_eq!(threading.parent_event_id, None);
         assert!(!notice_references(&notice, &edit.id.to_hex()));
     }
 
