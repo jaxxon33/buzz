@@ -119,8 +119,14 @@ pub enum AcpError {
     #[error("Agent reported error (code {code}): {message}")]
     AgentError { code: i64, message: String },
 
-    #[error("Provider usage quota exhausted")]
-    ProviderQuotaExhausted { code: i64 },
+    #[error("{}", match detail {
+        Some(detail) => format!("Provider usage quota exhausted: {detail}"),
+        None => "Provider usage quota exhausted".to_string(),
+    })]
+    ProviderQuotaExhausted {
+        code: Option<i64>,
+        detail: Option<String>,
+    },
 }
 
 /// Decode the adapter's JSON-RPC error before reducing it to a display message.
@@ -130,7 +136,10 @@ fn agent_error_from_json(error: &serde_json::Value) -> AcpError {
     // JSON-RPC Internal error. The structured cause distinguishes it from a
     // transient throttle, a context limit, and an unrelated internal error.
     if code == -32603 && error["data"]["codexErrorInfo"] == "usageLimitExceeded" {
-        return AcpError::ProviderQuotaExhausted { code };
+        return AcpError::ProviderQuotaExhausted {
+            code: Some(code),
+            detail: None,
+        };
     }
 
     let message = match error.get("message").and_then(|m| m.as_str()) {
@@ -138,6 +147,34 @@ fn agent_error_from_json(error: &serde_json::Value) -> AcpError {
         None => error.to_string(),
     };
     AcpError::AgentError { code, message }
+}
+
+/// Match the terminal error-step `agent_message_chunk` that Antigravity ACP
+/// Server (`agy acp` 1.5.14) emits before ending a turn with
+/// `stopReason: "end_turn"` on provider quota exhaustion.
+///
+/// Antigravity does not return a JSON-RPC error for backend executor errors;
+/// instead its ACP server renders a visible `ERROR_MESSAGE` step with
+/// `"\n⚠ <msg>\n"` (U+26A0 without FE0F) and completes `session/prompt` with
+/// `end_turn`. Requiring that exact framing plus a verified quota/credits
+/// message distinguishes real quota exhaustion from transient high-traffic
+/// (`RATE_LIMIT_EXCEEDED` / `MODEL_CAPACITY_EXHAUSTED`), auth failures, and
+/// ordinary model prose.
+fn antigravity_quota_error_from_chunk(text: &str) -> Option<&str> {
+    let body = text.strip_prefix("\n\u{26a0} ")?.strip_suffix('\n')?;
+    if body.contains('\n') {
+        return None;
+    }
+    const PREFIXES: &[&str] = &[
+        "Third-party quota reached.",
+        "You have exhausted your quota on this model.",
+        "You have exhausted your capacity on this model.",
+        "Your AI credits balance is too low to continue.",
+    ];
+    PREFIXES
+        .iter()
+        .any(|prefix| body.starts_with(prefix))
+        .then_some(body)
 }
 
 fn build_initialize_params() -> serde_json::Value {
@@ -239,6 +276,16 @@ pub struct AcpClient {
     /// is new enough to accept `--thinking-display`.
     claude_thinking_summaries: bool,
     reply_text: crate::reply_delivery::TurnText,
+    /// Whether `initialize` identified this subprocess as Antigravity ACP
+    /// Server (`agentCapabilities._meta.antigravity` or `agentInfo.name`).
+    antigravity_adapter: bool,
+    /// Session ID of the currently executing `session/prompt` turn, used to
+    /// scope Antigravity terminal error-chunk detection to the active turn.
+    active_prompt_session_id: Option<String>,
+    /// Verified Antigravity quota-exhaustion message observed as the latest
+    /// progress update in the active turn; cleared if the turn produces any
+    /// further tool call, thought, plan, or non-empty message chunk.
+    turn_antigravity_quota_error: Option<String>,
 }
 
 /// Recursively merge `overlay` into `base`, with `overlay` winning on scalar/shape
@@ -658,6 +705,9 @@ impl AcpClient {
             standard_adapter,
             claude_thinking_summaries,
             reply_text: Default::default(),
+            antigravity_adapter: false,
+            active_prompt_session_id: None,
+            turn_antigravity_quota_error: None,
         })
     }
 
@@ -717,6 +767,13 @@ impl AcpClient {
             .pointer("/_meta/steering/supported")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        self.antigravity_adapter = result
+            .pointer("/agentCapabilities/_meta/antigravity")
+            .is_some_and(serde_json::Value::is_object)
+            || result
+                .pointer("/agentInfo/name")
+                .and_then(serde_json::Value::as_str)
+                == Some("Antigravity ACP Server");
         tracing::debug!(target: "acp::init", "initialize response: {result}");
         Ok(result)
     }
@@ -902,6 +959,8 @@ impl AcpClient {
         // misattributed to this turn.
         self.goose_usage.begin_turn(session_id);
         self.standard_usage.begin_turn(session_id);
+        self.active_prompt_session_id = Some(session_id.to_owned());
+        self.turn_antigravity_quota_error = None;
 
         self.last_prompt_id = Some(self.next_id);
         let id = self.next_id;
@@ -918,6 +977,8 @@ impl AcpClient {
         if let Err(e) = self.write_ndjson(&msg).await {
             self.last_prompt_id = None;
             self.current_hard_deadline = None;
+            self.active_prompt_session_id = None;
+            self.turn_antigravity_quota_error = None;
             return Err(e);
         }
 
@@ -930,6 +991,9 @@ impl AcpClient {
                 max_duration,
             )
             .await;
+
+        self.active_prompt_session_id = None;
+        let antigravity_quota_error = self.turn_antigravity_quota_error.take();
 
         // On timeout errors, leave current_hard_deadline set so cancel_with_cleanup
         // can inherit the remaining budget. Clear it on all other outcomes.
@@ -947,7 +1011,16 @@ impl AcpClient {
                 self.current_hard_deadline = None;
             }
         }
-        self.parse_prompt_response(session_id, &result?)
+        let stop_reason = self.parse_prompt_response(session_id, &result?)?;
+        if stop_reason == StopReason::EndTurn {
+            if let Some(detail) = antigravity_quota_error {
+                return Err(AcpError::ProviderQuotaExhausted {
+                    code: None,
+                    detail: Some(detail),
+                });
+            }
+        }
+        Ok(stop_reason)
     }
 
     /// Send a `session/cancel` **notification** (no `id` field, no response expected).
@@ -1134,6 +1207,8 @@ impl AcpClient {
         let prompt_id = self.last_prompt_id.take().ok_or_else(|| {
             AcpError::Protocol("cancel_with_cleanup called with no in-flight prompt".into())
         })?;
+        self.active_prompt_session_id = None;
+        self.turn_antigravity_quota_error = None;
 
         // Step 1: respond to any pending permission request with "cancelled",
         // but only if we haven't already responded (guards against double-response race).
@@ -1861,20 +1936,43 @@ impl AcpClient {
             .get("sessionUpdate")
             .and_then(|v| v.as_str())
             .unwrap_or("unknown");
+        let matches_active_antigravity_turn = self.antigravity_adapter
+            && self.active_prompt_session_id.is_some()
+            && msg.pointer("/params/sessionId").and_then(|v| v.as_str())
+                == self.active_prompt_session_id.as_deref();
 
         match update_type {
             "agent_message_chunk" => {
-                if let Some(text) = update["content"]["text"].as_str() {
+                let text = update["content"]["text"].as_str();
+                if let Some(text) = text {
                     self.reply_text.message(
                         text,
                         update.get("messageId").and_then(serde_json::Value::as_str),
                     );
                     tracing::info!(target: "acp::stream", "{text}");
                 }
+                if matches_active_antigravity_turn {
+                    let is_text =
+                        update.pointer("/content/type").and_then(|v| v.as_str()) == Some("text");
+                    if is_text {
+                        if let Some(text) = text {
+                            if let Some(detail) = antigravity_quota_error_from_chunk(text) {
+                                self.turn_antigravity_quota_error = Some(detail.to_owned());
+                            } else if !text.is_empty() {
+                                self.turn_antigravity_quota_error = None;
+                            }
+                        }
+                    } else {
+                        self.turn_antigravity_quota_error = None;
+                    }
+                }
                 false
             }
             "tool_call" => {
                 self.reply_text.tool_started();
+                if matches_active_antigravity_turn {
+                    self.turn_antigravity_quota_error = None;
+                }
                 let title = update
                     .get("title")
                     .and_then(|v| v.as_str())
@@ -1887,6 +1985,9 @@ impl AcpClient {
                 true
             }
             "tool_call_update" => {
+                if matches_active_antigravity_turn {
+                    self.turn_antigravity_quota_error = None;
+                }
                 let tool_id = update
                     .get("toolCallId")
                     .and_then(|v| v.as_str())
@@ -1896,10 +1997,16 @@ impl AcpClient {
                 false
             }
             "plan" => {
+                if matches_active_antigravity_turn {
+                    self.turn_antigravity_quota_error = None;
+                }
                 tracing::info!(target: "acp::plan", "plan update received");
                 false
             }
             "agent_thought_chunk" => {
+                if matches_active_antigravity_turn {
+                    self.turn_antigravity_quota_error = None;
+                }
                 if let Some(text) = update["content"]["text"].as_str() {
                     tracing::debug!(target: "acp::thought", "{text}");
                 }
@@ -5304,11 +5411,203 @@ sleep 1"#,
                 serde_json::json!({"code": code, "message": "Internal error", "data": data});
             let outcome = super::agent_error_from_json(&error);
             assert_eq!(
-                matches!(outcome, AcpError::ProviderQuotaExhausted { code: -32603 }),
+                matches!(
+                    outcome,
+                    AcpError::ProviderQuotaExhausted {
+                        code: Some(-32603),
+                        detail: None,
+                    }
+                ),
                 exhausted,
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn antigravity_quota_chunk_classification_distinguishes_quota_from_other_errors() {
+        for (chunk, expected) in [
+            (
+                "\n\u{26a0} Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 4h37m11s.\n",
+                Some("Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 4h37m11s."),
+            ),
+            (
+                "\n\u{26a0} You have exhausted your quota on this model.\n",
+                Some("You have exhausted your quota on this model."),
+            ),
+            (
+                "\n\u{26a0} You have exhausted your capacity on this model. Your quota will reset after 2h.\n",
+                Some("You have exhausted your capacity on this model. Your quota will reset after 2h."),
+            ),
+            (
+                "\n\u{26a0} Your AI credits balance is too low to continue.\n",
+                Some("Your AI credits balance is too low to continue."),
+            ),
+            // Transient rate limit / high traffic must not be classified as quota exhaustion.
+            (
+                "\n\u{26a0} Our servers are experiencing high traffic right now, please try again in a minute. (RESOURCE_EXHAUSTED (code 429): Rate limit)\n",
+                None,
+            ),
+            (
+                "\n\u{26a0} Our servers are experiencing high traffic right now, please try again in a minute. (RESOURCE_EXHAUSTED (code 429): No capacity)\n",
+                None,
+            ),
+            // Auth and generic errors must not trigger quota exhaustion.
+            ("\n\u{26a0} Invalid API key\n", None),
+            ("\n\u{26a0} Agent execution terminated due to error.\n", None),
+            // Ordinary prose or altered framing must not match.
+            (
+                "Third-party quota reached. Please switch to Gemini models.",
+                None,
+            ),
+            ("\u{26a0} Third-party quota reached.\n", None),
+            ("\n\u{26a0} Third-party quota reached.", None),
+            ("\n\u{26a0}\u{fe0f} Third-party quota reached.\n", None),
+            (
+                "\n\u{26a0} Third-party quota reached.\nsecond line\n",
+                None,
+            ),
+        ] {
+            assert_eq!(
+                super::antigravity_quota_error_from_chunk(chunk),
+                expected,
+                "{chunk:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn antigravity_terminal_quota_chunk_turns_end_turn_into_provider_quota_exhausted() {
+        let script = r#"
+            read -r INIT
+            INIT_ID=$(printf '%s' "$INIT" | sed -E 's/.*"id":([0-9]+).*/\1/')
+            echo '{"jsonrpc":"2.0","id":'"$INIT_ID"',"result":{"protocolVersion":1,"agentCapabilities":{"_meta":{"antigravity":{"tier":true}}},"agentInfo":{"name":"Antigravity ACP Server","version":"1.5.14"}}}'
+            read -r P1
+            P1_ID=$(printf '%s' "$P1" | sed -E 's/.*"id":([0-9]+).*/\1/')
+            echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"run_command","kind":"execute"}}}'
+            echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed"}}}'
+            echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 4h37m11s.\n"}}}}'
+            echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"usage_update","used":100,"size":250000}}}'
+            echo '{"jsonrpc":"2.0","id":'"$P1_ID"',"result":{"stopReason":"end_turn"}}'
+            read -r P2
+            P2_ID=$(printf '%s' "$P2" | sed -E 's/.*"id":([0-9]+).*/\1/')
+            echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Recovered after reset."}}}}'
+            echo '{"jsonrpc":"2.0","id":'"$P2_ID"',"result":{"stopReason":"end_turn"}}'
+            sleep 1
+        "#;
+        let mut client = spawn_script(script).await;
+        client.initialize().await.unwrap();
+
+        let err = client
+            .session_prompt_with_idle_timeout(
+                "s-1",
+                "do work",
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        match err {
+            AcpError::ProviderQuotaExhausted {
+                code: None,
+                detail: Some(detail),
+            } => {
+                assert!(
+                    detail.starts_with("Third-party quota reached.")
+                        && detail.contains("Resets in 4h37m11s."),
+                    "unexpected detail: {detail}"
+                );
+            }
+            other => panic!("expected ProviderQuotaExhausted without RPC code, got {other:?}"),
+        }
+
+        // Subsequent turn on the same session must not inherit the prior turn's latch.
+        let stop = client
+            .session_prompt_with_idle_timeout(
+                "s-1",
+                "retry later",
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stop, StopReason::EndTurn);
+    }
+
+    #[tokio::test]
+    async fn antigravity_quota_detection_ignores_non_terminal_other_session_cancelled_and_non_agy()
+    {
+        // 1. Non-terminal quota chunk followed by further agent output stays EndTurn.
+        // 2. Quota chunk for a different sessionId stays EndTurn.
+        // 3. Quota chunk ending in Cancelled stays Cancelled.
+        // 4. Transient high-traffic chunk stays EndTurn.
+        let agy_script = r#"
+            read -r INIT
+            INIT_ID=$(printf '%s' "$INIT" | sed -E 's/.*"id":([0-9]+).*/\1/')
+            echo '{"jsonrpc":"2.0","id":'"$INIT_ID"',"result":{"protocolVersion":1,"agentCapabilities":{"_meta":{"antigravity":{"tier":true}}},"agentInfo":{"name":"Antigravity ACP Server","version":"1.5.14"}}}'
+            read -r P1
+            P1_ID=$(printf '%s' "$P1" | sed -E 's/.*"id":([0-9]+).*/\1/')
+            echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n⚠ You have exhausted your quota on this model.\n"}}}}'
+            echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Continued normally."}}}}'
+            echo '{"jsonrpc":"2.0","id":'"$P1_ID"',"result":{"stopReason":"end_turn"}}'
+            read -r P2
+            P2_ID=$(printf '%s' "$P2" | sed -E 's/.*"id":([0-9]+).*/\1/')
+            echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n⚠ You have exhausted your quota on this model.\n"}}}}'
+            echo '{"jsonrpc":"2.0","id":'"$P2_ID"',"result":{"stopReason":"end_turn"}}'
+            read -r P3
+            P3_ID=$(printf '%s' "$P3" | sed -E 's/.*"id":([0-9]+).*/\1/')
+            echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n⚠ You have exhausted your quota on this model.\n"}}}}'
+            echo '{"jsonrpc":"2.0","id":'"$P3_ID"',"result":{"stopReason":"cancelled"}}'
+            read -r P4
+            P4_ID=$(printf '%s' "$P4" | sed -E 's/.*"id":([0-9]+).*/\1/')
+            echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n⚠ Our servers are experiencing high traffic right now, please try again in a minute. (RESOURCE_EXHAUSTED (code 429): Rate limit)\n"}}}}'
+            echo '{"jsonrpc":"2.0","id":'"$P4_ID"',"result":{"stopReason":"end_turn"}}'
+            sleep 1
+        "#;
+        let mut client = spawn_script(agy_script).await;
+        client.initialize().await.unwrap();
+
+        for (prompt, expected) in [
+            ("non-terminal", StopReason::EndTurn),
+            ("other-session", StopReason::EndTurn),
+            ("cancelled", StopReason::Cancelled),
+            ("transient-rate-limit", StopReason::EndTurn),
+        ] {
+            let stop = client
+                .session_prompt_with_idle_timeout(
+                    "s-1",
+                    prompt,
+                    std::time::Duration::from_secs(2),
+                    std::time::Duration::from_secs(5),
+                )
+                .await
+                .unwrap();
+            assert_eq!(stop, expected, "case {prompt}");
+        }
+
+        // 5. Non-Antigravity adapter emitting the same text is unaffected.
+        let other_script = r#"
+            read -r INIT
+            INIT_ID=$(printf '%s' "$INIT" | sed -E 's/.*"id":([0-9]+).*/\1/')
+            echo '{"jsonrpc":"2.0","id":'"$INIT_ID"',"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"other-acp","version":"1.0.0"}}}'
+            read -r P1
+            P1_ID=$(printf '%s' "$P1" | sed -E 's/.*"id":([0-9]+).*/\1/')
+            echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n⚠ You have exhausted your quota on this model.\n"}}}}'
+            echo '{"jsonrpc":"2.0","id":'"$P1_ID"',"result":{"stopReason":"end_turn"}}'
+            sleep 1
+        "#;
+        let mut other = spawn_script(other_script).await;
+        other.initialize().await.unwrap();
+        let stop = other
+            .session_prompt_with_idle_timeout(
+                "s-1",
+                "hello",
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stop, StopReason::EndTurn);
     }
 
     // ── build_codex_config_env ────────────────────────────────────────────────
