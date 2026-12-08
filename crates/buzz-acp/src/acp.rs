@@ -110,6 +110,9 @@ pub enum AcpError {
     #[error("Write timeout — agent stopped reading stdin (blocked for {0:?})")]
     WriteTimeout(std::time::Duration),
 
+    #[error("Reply delivery failed: {0}")]
+    ReplyDelivery(String),
+
     #[error("Protocol error: {0}")]
     Protocol(String),
 
@@ -235,6 +238,7 @@ pub struct AcpClient {
     /// readable thinking unless asked; set only when the CLI the adapter runs
     /// is new enough to accept `--thinking-display`.
     claude_thinking_summaries: bool,
+    reply_text: crate::reply_delivery::TurnText,
 }
 
 /// Recursively merge `overlay` into `base`, with `overlay` winning on scalar/shape
@@ -605,6 +609,15 @@ impl AcpClient {
                 _ => None,
             };
         cmd.envs(launch_env.iter().cloned());
+        // The bridge now owns the accepted-delivery guard. Its one empty-output
+        // retry must not be multiplied by the generic agent's advisory nags.
+        if extra_env
+            .iter()
+            .any(|(k, v)| k == "BUZZ_AGENT_BRIDGE_REPLY" && v == "1")
+        {
+            cmd.env("BUZZ_AGENT_REQUIRE_REPLY", "0");
+        }
+
         cmd.env_remove(launch::PREFIX_ENV);
         let claude_thinking_summaries = standard_adapter == Some(StandardAdapterKind::Claude)
             && !launch_prefixed
@@ -644,7 +657,13 @@ impl AcpClient {
             standard_usage: StandardUsageTracker::default(),
             standard_adapter,
             claude_thinking_summaries,
+            reply_text: Default::default(),
         })
+    }
+
+    /// Consume the terminal message text captured for the latest prompt.
+    pub(crate) fn take_reply_text(&mut self) -> crate::reply_delivery::TurnText {
+        std::mem::take(&mut self.reply_text)
     }
 
     /// Attach a local observer feed to this ACP client.
@@ -873,6 +892,7 @@ impl AcpClient {
         idle_timeout: std::time::Duration,
         max_duration: std::time::Duration,
     ) -> Result<StopReason, AcpError> {
+        self.reply_text = Default::default();
         let params = build_prompt_params(session_id, prompt_blocks);
         let hard_deadline = tokio::time::Instant::now() + max_duration;
         self.current_hard_deadline = Some(hard_deadline);
@@ -1845,11 +1865,16 @@ impl AcpClient {
         match update_type {
             "agent_message_chunk" => {
                 if let Some(text) = update["content"]["text"].as_str() {
+                    self.reply_text.message(
+                        text,
+                        update.get("messageId").and_then(serde_json::Value::as_str),
+                    );
                     tracing::info!(target: "acp::stream", "{text}");
                 }
                 false
             }
             "tool_call" => {
+                self.reply_text.tool_started();
                 let title = update
                     .get("title")
                     .and_then(|v| v.as_str())

@@ -65,7 +65,13 @@ impl PoolStartup {
             agents: config.agents,
             command: config.agent_command.clone(),
             args: config.agent_args.clone(),
-            extra_env: config.persona_env_vars.clone(),
+            extra_env: {
+                let mut env = config.persona_env_vars.clone();
+                if config.auto_reply_text {
+                    env.push(("BUZZ_AGENT_BRIDGE_REPLY".to_string(), "1".to_string()));
+                }
+                env
+            },
             has_generated_codex_config: config.has_generated_codex_config,
             model: config.model.clone(),
             effort_level: config.effort_level.clone(),
@@ -101,10 +107,15 @@ fn make_prompt_context(
             let base = base_prompt_content
                 .map(String::as_str)
                 .unwrap_or(include_str!("base_prompt.md"));
-            Some(if matches!(mode, SessionMode::Task) {
+            let standing = if matches!(mode, SessionMode::Task) {
                 format!("{base}\n\n{}", include_str!("session_model_task.md"))
             } else {
                 config.session_policy.append_session_model(base)
+            };
+            Some(if config.auto_reply_text {
+                format!("{standing}\n\nTransport delivery mode: the bridge publishes your final assistant message to the supplied reply destination if no accepted tool reply was sent. End with a concise final answer. Do not stay silent for a waiting request. Tool commentary and thoughts are not published.")
+            } else {
+                standing
             })
         },
         heartbeat_prompt: config.heartbeat_prompt.clone(),
@@ -113,6 +124,7 @@ fn make_prompt_context(
         channel_info: pool::ChannelInfoResolver::new(channels, rest_client),
         context_message_limit: config.context_message_limit,
         max_turns_per_session: config.max_turns_per_session,
+        auto_reply_text: config.auto_reply_text,
         permission_mode: config.permission_mode,
         agent_keys: config.keys.clone(),
         agent_owner_pubkey: resolve_agent_owner(config)

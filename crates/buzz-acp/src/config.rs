@@ -397,6 +397,10 @@ pub struct CliArgs {
           value_parser = clap::value_parser!(u32))]
     pub max_turns_per_session: u32,
 
+    /// Publish terminal ACP text when no accepted tool reply exists. Canary opt-in.
+    #[arg(long, env = "BUZZ_ACP_AUTO_REPLY_TEXT", default_value_t = false)]
+    pub auto_reply_text: bool,
+
     /// Disable automatic presence (online/offline) status.
     #[arg(long, env = "BUZZ_ACP_NO_PRESENCE")]
     pub no_presence: bool,
@@ -576,6 +580,7 @@ pub struct Config {
     pub context_message_limit: u32,
     /// Maximum turns per session before proactive rotation. 0 = disabled.
     pub max_turns_per_session: u32,
+    pub auto_reply_text: bool,
     pub presence_enabled: bool,
     pub typing_enabled: bool,
     /// Whether NIP-AE agent core memory injection is enabled. When false,
@@ -1214,6 +1219,7 @@ impl Config {
             config_path: args.config,
             context_message_limit: args.context_message_limit,
             max_turns_per_session: args.max_turns_per_session,
+            auto_reply_text: args.auto_reply_text,
             presence_enabled: !args.no_presence,
             typing_enabled: !args.no_typing,
             memory_enabled: args.memory && !args.no_memory,
@@ -1595,6 +1601,7 @@ mod tests {
             config_path: PathBuf::from("./buzz-acp.toml"),
             context_message_limit: 12,
             max_turns_per_session: 0,
+            auto_reply_text: false,
             presence_enabled: true,
             typing_enabled: true,
             memory_enabled: true,

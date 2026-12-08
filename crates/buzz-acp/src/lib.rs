@@ -18,6 +18,7 @@ mod prompt_project;
 mod queue;
 mod recovery_wake;
 mod relay;
+mod reply_delivery;
 mod run_task;
 mod runtime;
 use runtime::{AgentRuntime, PoolStartup, SessionMode};
@@ -5412,6 +5413,14 @@ fn handle_prompt_result(
                 // the failed turn without replaying a potentially partial job.
                 let content = "⚠️ I couldn't finish the last request because the provider's usage quota is exhausted. Re-send once it replenishes.".to_string();
                 spawn_failure_notice(rest_client, &batch, content);
+            } else if matches!(
+                &result.outcome,
+                PromptOutcome::Error(acp::AcpError::ReplyDelivery(_))
+            ) {
+                // Empty was already retried once inside the cancellation-aware
+                // turn. Never rerun tools/model merely to retry publication.
+                spawn_failure_notice(rest_client, &batch,
+                    "⚠️ I couldn't confirm delivery of a reply. The turn was not marked successful; please retry or contact the agent owner.".to_string());
             } else if matches!(&result.outcome, PromptOutcome::Error(e) if is_auth_error(e)) {
                 // Auth errors are non-retryable: the token won't self-repair
                 // between retries, so requeueing only wastes attempt slots and
@@ -10173,6 +10182,7 @@ mod build_mcp_servers_tests {
             config_path: std::path::PathBuf::from("./buzz-acp.toml"),
             context_message_limit: 12,
             max_turns_per_session: 0,
+            auto_reply_text: false,
             presence_enabled: true,
             typing_enabled: true,
             memory_enabled: false,
@@ -11310,6 +11320,7 @@ mod error_outcome_emission_tests {
             config_path: std::path::PathBuf::from("./buzz-acp.toml"),
             context_message_limit: 12,
             max_turns_per_session: 0,
+            auto_reply_text: false,
             presence_enabled: true,
             typing_enabled: true,
             memory_enabled: false,

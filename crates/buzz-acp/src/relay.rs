@@ -289,6 +289,35 @@ fn unix_now_secs() -> u64 {
         .as_secs()
 }
 
+// Only the relay's bounded public rejection message is retained. Headers,
+// signed request bodies and credentials are never included in diagnostics.
+async fn bounded_rejection_reason(mut response: reqwest::Response) -> String {
+    let read = async {
+        let mut bytes = Vec::new();
+        while bytes.len() < 2048 {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    let count = chunk.len().min(2048 - bytes.len());
+                    bytes.extend_from_slice(&chunk[..count]);
+                }
+                _ => break,
+            }
+        }
+        serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "no structured relay rejection message".to_string())
+    };
+    tokio::time::timeout(Duration::from_secs(2), read)
+        .await
+        .unwrap_or_else(|_| "relay rejection body timed out".to_string())
+}
+
 impl RestClient {
     /// Fetch the relay's stable signing identity from its NIP-11 document.
     ///
@@ -449,14 +478,13 @@ impl RestClient {
                     // Surface non-retriable statuses (401/403/500/…): callers
                     // often swallow the Err, and a silent auth failure here has
                     // previously masqueraded as "the agent just went quiet".
+                    let status = resp.status();
+                    let reason = bounded_rejection_reason(resp).await;
                     tracing::warn!(
-                        "{method} {path} returned non-retriable HTTP {}",
-                        resp.status()
+                        "{method} {path} returned non-retriable HTTP {status}: {reason}"
                     );
                     return Err(RelayError::Http(format!(
-                        "{method} {} returned HTTP {}",
-                        path,
-                        resp.status()
+                        "{method} {path} returned HTTP {status}: {reason}"
                     )));
                 }
                 Err(e) if e.is_timeout() || e.is_connect() => {
@@ -589,7 +617,14 @@ impl RestClient {
     pub async fn submit_event(&self, event: &Event) -> Result<Value, RelayError> {
         let body_bytes = serde_json::to_vec(event)
             .map_err(|e| RelayError::Http(format!("event serialize error: {e}")))?;
-        let resp = self.bridge_post("/events", &body_bytes).await?;
+        let resp = self
+            .bridge_post("/events", &body_bytes)
+            .await
+            .map_err(|error| {
+                tracing::warn!(event_kind = event.kind.as_u16(), event_id = %event.id,
+                "event publication rejected: {error}");
+                error
+            })?;
         let text = resp
             .text()
             .await
