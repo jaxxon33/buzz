@@ -6,6 +6,16 @@ code style, PR process, architecture), see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
 
+## This fork (jaxxon33/buzz)
+
+Paul's rule, 2026-12-08: the relay runs Block's image. Build new features in
+hive-api, the Hive apps or agent tools, not here. Only patch the relay for a
+bug or security fix, and ask Paul first. If a plan needs a relay change, offer
+a version that doesn't need one. If a feature would help every Buzz user,
+suggest offering it to Block (that is public under Paul's name, so ask first).
+
+---
+
 ## Product Contract
 
 Before planning or reviewing a non-trivial change:
