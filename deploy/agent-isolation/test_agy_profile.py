@@ -394,6 +394,47 @@ class AgyProfile(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'granted SSH'):
                 agy_profile.audit(pilot, pilot.NAME, DERIVED, ssh=True)
 
+    def test_worker_limits_follow_slot_count_and_audit_matches(self):
+        self.assertEqual(agy_profile.worker_limits(None), (4, 512))
+        self.assertEqual(agy_profile.worker_limits('4'), (4, 512))
+        self.assertEqual(agy_profile.worker_limits('5'), (8, 1024))
+        self.assertEqual(agy_profile.worker_limits('8'), (8, 1024))
+        for bad in ['0', '9', '-1', 'four', '4.5']:
+            with self.assertRaisesRegex(ValueError, 'BUZZ_ACP_AGENTS'):
+                agy_profile.worker_limits(bad)
+        with self.assertRaisesRegex(ValueError, 'BUZZ_ACP_AGENTS'):
+            agy_profile.validate_environment({'BUZZ_PRIVATE_KEY': 'k', 'BUZZ_RELAY_URL': 'wss://r',
+                                              'BUZZ_ACP_MODEL': 'gemini-4-neon-high', 'BUZZ_ACP_AGENTS': '12'})
+        args = agy_profile.runtime_args(pilot, DERIVED, slots='8')
+        self.assertEqual(args[args.index('--memory') + 1], '8g')
+        self.assertEqual(args[args.index('--pids-limit') + 1], '1024')
+        args = agy_profile.runtime_args(pilot, DERIVED)
+        self.assertEqual(args[args.index('--memory') + 1], '4g')
+        self.assertEqual(args[args.index('--pids-limit') + 1], '512')
+
+        self.addCleanup(pilot.configure_profile, pilot.AGENT, pilot.UID, pilot.DISPLAY_NAME)
+        pilot.configure_profile('new-agy', 62000, 'new-agy')
+        mounts = [{'Type': 'volume', 'Destination': '/workspace', 'Name': pilot.VOLUME, 'RW': True},
+                  {'Type': 'volume', 'Destination': '/home/paul', 'Name': pilot.NAME + '-home', 'RW': True}]
+
+        def inspect(env, memory, pids):
+            data = {'Image': DERIVED, 'Config': {'User': '62000:62000', 'Env': env},
+                    'AppArmorProfile': 'docker-default', 'Mounts': mounts, 'HostConfig': {
+                        'NetworkMode': 'bridge', 'PidMode': '', 'IpcMode': 'private', 'Privileged': False,
+                        'ReadonlyRootfs': True, 'CapAdd': None, 'CapDrop': ['ALL'],
+                        'SecurityOpt': ['no-new-privileges:true'], 'Memory': memory * 1024 ** 3,
+                        'NanoCpus': 2 * 10 ** 9, 'PidsLimit': pids}}
+            return mock.patch.object(pilot, 'docker', return_value=subprocess.CompletedProcess(
+                [], 0, stdout=json.dumps([data])))
+
+        with inspect(['BUZZ_ACP_AGENTS=8'], 8, 1024):
+            agy_profile.audit(pilot, pilot.NAME, DERIVED)
+        with inspect(['BUZZ_ACP_AGENTS=4'], 4, 512):
+            agy_profile.audit(pilot, pilot.NAME, DERIVED)
+        for env, memory, pids in [(['BUZZ_ACP_AGENTS=4'], 8, 1024), (['BUZZ_ACP_AGENTS=8'], 4, 512), ([], 8, 1024)]:
+            with inspect(env, memory, pids), self.assertRaisesRegex(ValueError, 'private worker boundary'):
+                agy_profile.audit(pilot, pilot.NAME, DERIVED)
+
     def test_grant_copies_only_own_key_and_ag_pin_then_restarts(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)

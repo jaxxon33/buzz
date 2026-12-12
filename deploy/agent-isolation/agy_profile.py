@@ -58,6 +58,7 @@ SSH_CONFIG = """Host *
 Host ag
     HostName 100.109.21.86
 """
+MAX_SLOTS = 8
 # Gemini plus the Claude/GPT-OSS models the same Google plan offers through agy.
 MODEL = re.compile(r'(?:gemini|claude|gpt-oss)-[a-z0-9]+(?:[-.][a-z0-9]+){1,15}')
 
@@ -71,6 +72,26 @@ def validate_environment(values):
         raise ValueError('Use an explicit agy model ID, such as gemini-4-neon-medium or claude-opus-5-5-medium')
     if values.get('BUZZ_ACP_AGENT_ARGS', '') not in {'', 'acp'}:
         raise ValueError('agy profiles run only the pinned image adapter (agy acp)')
+    worker_limits(values.get('BUZZ_ACP_AGENTS'))
+
+
+def worker_limits(slots):
+    """Size the worker for its parallel agy sessions (BUZZ_ACP_AGENTS, buzz-acp default 1).
+
+    Each agy session peaks near 0.8 GiB, so up to 4 slots keep the original
+    4 GiB/512-pid boundary and 5-8 slots get 8 GiB/1024 pids. More is refused.
+    """
+    slots = '1' if slots in (None, '') else str(slots)
+    if not slots.isdigit() or not 1 <= int(slots) <= MAX_SLOTS:
+        raise ValueError(f'agy BUZZ_ACP_AGENTS must be 1-{MAX_SLOTS}')
+    return (4, 512) if int(slots) <= 4 else (8, 1024)
+
+
+def container_slots(data):
+    for item in data['Config'].get('Env') or []:
+        if item.startswith('BUZZ_ACP_AGENTS='):
+            return item.split('=', 1)[1]
+    return None
 
 
 def forwarded(pilot):
@@ -88,10 +109,11 @@ def ssh_granted(record):
     return True
 
 
-def runtime_args(pilot, image, name=None, entrypoint=None, network='bridge', ssh=False):
+def runtime_args(pilot, image, name=None, entrypoint=None, network='bridge', ssh=False, slots=None):
     args = pilot.runtime_args(image, name=name, entrypoint=entrypoint, network=network)
-    args[args.index('--memory') + 1] = '4g'
-    args[args.index('--pids-limit') + 1] = '512'
+    memory, pids = worker_limits(slots)
+    args[args.index('--memory') + 1] = f'{memory}g'
+    args[args.index('--pids-limit') + 1] = str(pids)
     # No D-Bus/keyring is reachable, so agy keeps its login in the private home.
     args += ['--mount', f'type=volume,source={pilot.NAME}-home,target=/home/paul']
     if ssh:
@@ -104,11 +126,12 @@ def audit(pilot, name, image, network='bridge', ssh=False):
     """Reject unexpected launch authority without printing secret environment."""
     data = json.loads(pilot.docker(['inspect', name], capture_output=True, text=True).stdout)[0]
     host = data['HostConfig']
+    memory, pids = worker_limits(container_slots(data))
     if (data['Image'] != image or data['Config']['User'] != f'{pilot.UID}:{pilot.UID}' or
             host['NetworkMode'] != network or host['PidMode'] or host['IpcMode'] != 'private' or
             host['Privileged'] or not host['ReadonlyRootfs'] or host['CapAdd'] or host['CapDrop'] != ['ALL'] or
             host['SecurityOpt'] != ['no-new-privileges:true'] or data['AppArmorProfile'] != 'docker-default' or
-            host['Memory'] != 4 * 1024 ** 3 or host['NanoCpus'] != 2 * 10 ** 9 or host['PidsLimit'] != 512):
+            host['Memory'] != memory * 1024 ** 3 or host['NanoCpus'] != 2 * 10 ** 9 or host['PidsLimit'] != pids):
         raise ValueError('agy launch authority differs from its private worker boundary')
     mounts = shared_prompt.audit_mounts(hive_secrets.audit_mounts(data['Mounts'], pilot.AGENT))
     actual = {(item['Destination'], item.get('Name'), item['RW']) for item in mounts if item['Type'] != 'tmpfs'}
@@ -129,7 +152,7 @@ def start(pilot, image):
         raise ValueError('agy runtime image/model differs from its verified profile')
     if not os.environ.get('BUZZ_PRIVATE_KEY') or not os.environ.get('BUZZ_RELAY_URL'):
         raise ValueError('agy requires its own Buzz environment')
-    args = runtime_args(pilot, image, ssh=ssh_granted(record))
+    args = runtime_args(pilot, image, ssh=ssh_granted(record), slots=os.environ.get('BUZZ_ACP_AGENTS'))
     relay = urlsplit(os.environ['BUZZ_RELAY_URL']).hostname
     if not relay:
         raise ValueError('Missing relay hostname')
