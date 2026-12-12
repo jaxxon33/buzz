@@ -320,6 +320,7 @@ class AgyProfile(unittest.TestCase):
             dockerfile = (context / 'Dockerfile').read_text()
             self.assertNotIn('node', dockerfile.replace('native', ''))
             self.assertIn('LABEL buzz.isolation.native="agy"', dockerfile)
+            self.assertIn('ln -sf /opt/buzz/bin/buzz /usr/local/bin/buzz', dockerfile)
             self.assertEqual((context / 'runtime/agy').read_bytes(), b'synthetic agy')
             self.assertIn('agy acp --disable-telemetry', (context / 'bin/native-adapter').read_text())
             files = sorted(str(p.relative_to(context)) for p in context.rglob('*') if p.is_file())

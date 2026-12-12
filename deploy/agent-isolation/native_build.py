@@ -26,7 +26,8 @@ def reprofile(context, image, family, uid):
 USER 0
 RUN /usr/sbin/groupmod --gid {uid} native-worker \\
     && /usr/sbin/usermod --uid {uid} --gid {uid} native-worker \\
-    && chown {uid}:{uid} /home/paul
+    && chown {uid}:{uid} /home/paul \\
+    && ln -sf /opt/buzz/bin/buzz /usr/local/bin/buzz
 USER {uid}:{uid}
 ''')
     (context / 'manifest.json').write_text(json.dumps({'runtime': image, 'uid': uid,
@@ -113,6 +114,7 @@ COPY --chmod=0444 base-prompt.md contained.py relay_tunnel.py /opt/buzz/
 RUN /usr/sbin/groupadd --gid {uid} native-worker && /usr/sbin/useradd --uid {uid} --gid {uid} --home-dir /home/paul --no-create-home native-worker \\
     && mkdir -p /home/paul && chown {uid}:{uid} /home/paul \\
     && find /opt/buzz/native -type d -exec chmod a+rx {{}} + \\
+    && ln -sf /opt/buzz/bin/buzz /usr/local/bin/buzz \\
     {node_check}
 ENV HOME=/home/paul BUZZ_ACP_AGENT_COMMAND=/opt/buzz/bin/native-adapter BUZZ_ACP_AGENT_ARGS="" BUZZ_ACP_MCP_COMMAND=/opt/buzz/bin/buzz-dev-mcp
 LABEL buzz.isolation.native="{family}"

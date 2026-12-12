@@ -96,6 +96,7 @@ class Provisioning(unittest.TestCase):
             Path(args[args.index('--iidfile') + 1]).write_text(DERIVED)
             dockerfile = Path(args[-1], 'Dockerfile').read_text()
             self.assertIn('FROM buzz-provision-base:' + BASE.split(':')[1], dockerfile)
+            self.assertIn('ln -sf /opt/buzz/bin/buzz /usr/local/bin/buzz', dockerfile)
             self.assertNotIn('COPY', dockerfile)
             self.assertEqual(set(p.name for p in Path(args[-1]).iterdir()), {'Dockerfile', 'image-id'})
         return subprocess.CompletedProcess(args, 0, stdout=value)

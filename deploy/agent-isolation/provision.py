@@ -270,7 +270,7 @@ def _provision(pilot, agent, env_file, base):
                               'RUN chmod 0755 /etc/claude-code && chown 0:0 /etc/claude-code /etc/claude-code/managed-settings.json\n')
                 Path(context, 'Dockerfile').write_text(f'''FROM {local_base}
 USER 0:0
-RUN /usr/sbin/groupmod --gid {uid} {account} && /usr/sbin/usermod --uid {uid} --gid {uid} {account} && chown {uid}:{uid} {roots}
+RUN /usr/sbin/groupmod --gid {uid} {account} && /usr/sbin/usermod --uid {uid} --gid {uid} {account} && chown {uid}:{uid} {roots} && ln -sf /opt/buzz/bin/buzz /usr/local/bin/buzz
 {policy}USER {uid}:{uid}
 ''')
                 iid = Path(context) / 'image-id'
