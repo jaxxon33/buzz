@@ -12,7 +12,8 @@ COPY --chmod=0444 base-prompt.md /opt/buzz/base-prompt.md
 COPY --chmod=0444 contained.py relay_tunnel.py /opt/buzz/
 COPY --chmod=0444 ssh/known_hosts /opt/buzz/ssh/known_hosts
 COPY --chmod=0444 ssh/config /etc/ssh/ssh_config.d/90-buzz-agent.conf
-RUN chmod 0555 /opt/buzz/ssh
+RUN chmod 0555 /opt/buzz/ssh \
+    && ln -sf /opt/buzz/bin/buzz /usr/local/bin/buzz
 ENV HOME=/workspace PATH=/opt/buzz/bin:/usr/local/bin:/usr/bin:/bin \
     BUZZ_NEST=/workspace BUZZ_ACP_AGENT_COMMAND=/opt/buzz/bin/buzz-agent \
     BUZZ_ACP_AGENT_ARGS="" BUZZ_ACP_MCP_COMMAND=/opt/buzz/bin/buzz-dev-mcp \

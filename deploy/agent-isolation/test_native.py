@@ -18,6 +18,34 @@ class NativeConfiguration(unittest.TestCase):
     def test_session_policy_rides_the_pilot_allowlist(self):
         self.assertIn('BUZZ_ACP_SESSION_POLICY', native.FORWARDED)
 
+    def test_shared_images_symlink_buzz_into_system_bin(self):
+        import native_build
+        import io
+        import contextlib
+
+        dockerfile = (Path(__file__).with_name('Dockerfile')).read_text()
+        self.assertIn('ln -sf /opt/buzz/bin/buzz /usr/local/bin/buzz', dockerfile)
+
+        image = 'sha256:' + 'b' * 64
+        derived = 'sha256:' + 'c' * 64
+        captured = {}
+
+        def fake_docker(args, **kwargs):
+            if args[:2] == ['image', 'inspect'] and 'buzz.isolation.native' in args[-1]:
+                return subprocess.CompletedProcess(args, 0, stdout='cursor\n')
+            if args[:2] == ['image', 'inspect'] and args[2].startswith('buzz-native-cursor:'):
+                return subprocess.CompletedProcess(args, 0, stdout=derived + '\n')
+            if args[:2] == ['image', 'inspect']:
+                return subprocess.CompletedProcess(args, 0, stdout=image + '\n')
+            if args[0] == 'build':
+                captured['reprofile'] = (Path(args[-1]) / 'Dockerfile').read_text()
+            return subprocess.CompletedProcess(args, 0, stdout='')
+
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch.object(pilot, 'docker', side_effect=fake_docker), contextlib.redirect_stdout(io.StringIO()):
+                native_build.reprofile(Path(directory) / 'ctx', image, 'cursor', 61047)
+        self.assertIn('ln -sf /opt/buzz/bin/buzz /usr/local/bin/buzz', captured['reprofile'])
+
     def test_explicit_policy_is_pinned_to_selected_agents_and_snapshot(self):
         self.addCleanup(native.configure, 'claude-haiku')
         image = 'sha256:' + 'a' * 64
