@@ -67,7 +67,28 @@ pub enum HistoryItem {
     ToolResult(ToolResult),
 }
 
+/// Key of the `reasoning_details` object that carries plain `reasoning_content`
+/// text for replay on OpenAI-compatible Chat Completions.
+pub const REASONING_CONTENT_KEY: &str = "reasoning_content";
+
 impl HistoryItem {
+    /// Drop replayed `reasoning_content`, leaving every other provider's replay
+    /// state alone. Called when a new prompt starts: earlier thinking helps only
+    /// the job it belongs to, and would otherwise fill the context window.
+    pub fn clear_reasoning_content(&mut self) {
+        if let Self::Assistant {
+            reasoning_details, ..
+        } = self
+        {
+            if reasoning_details
+                .as_ref()
+                .is_some_and(|d| d.get(REASONING_CONTENT_KEY).is_some())
+            {
+                *reasoning_details = None;
+            }
+        }
+    }
+
     pub fn estimated_bytes(&self) -> usize {
         self.size_with(ToolResultContent::estimated_bytes)
     }
@@ -216,7 +237,8 @@ pub struct LlmResponse {
     /// Empty string when the provider returned no reasoning content.
     pub reasoning: String,
     /// Provider-owned replay state: OpenRouter's raw `reasoning_details` array,
-    /// or an `anthropic_content` object holding ordered native content blocks.
+    /// an `anthropic_content` object holding ordered native content blocks, or
+    /// (opt-in, see `Config::replay_reasoning`) a `reasoning_content` object.
     /// Kept opaque so signed thinking survives tool-result continuation. Each
     /// serializer consumes only its own shape, including after model switches.
     pub reasoning_details: Option<Value>,

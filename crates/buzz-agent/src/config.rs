@@ -385,6 +385,22 @@ pub fn parse_thinking_effort(raw: Option<&str>) -> Result<Option<ThinkingEffort>
     }
 }
 
+/// Parse `BUZZ_AGENT_TEMPERATURE`. Pure (env-free) for testability.
+///
+/// Unset or empty → `None` (field omitted from requests). Anything that is not
+/// a number in `0.0..=2.0` is a startup error.
+pub fn parse_temperature(raw: Option<&str>) -> Result<Option<f64>, String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match raw.parse::<f64>() {
+        Ok(t) if (0.0..=2.0).contains(&t) => Ok(Some(t)),
+        _ => Err(format!(
+            "config: BUZZ_AGENT_TEMPERATURE={raw} not supported (use a number from 0 to 2)"
+        )),
+    }
+}
+
 pub const MAX_PROMPT_BYTES: usize = 1024 * 1024;
 pub const MAX_SYSTEM_PROMPT_BYTES: usize = 512 * 1024;
 /// Total per-result byte ceiling (text + images). Sized for image-bearing
@@ -627,6 +643,17 @@ pub struct Config {
     /// Set via `BUZZ_AGENT_THINKING_SUMMARY`. Ignored on Anthropic, Chat
     /// Completions, and OpenRouter routes.
     pub thinking_summary: ThinkingSummary,
+    /// Sampling temperature for tool-loop requests on Chat Completions routes.
+    /// `None` = field omitted, so the server's default applies. Set via
+    /// `BUZZ_AGENT_TEMPERATURE`. Ignored on Responses and Anthropic routes,
+    /// whose reasoning models reject it.
+    pub temperature: Option<f64>,
+    /// Send the model its own `reasoning_content` back on later rounds of the
+    /// same prompt, so it need not re-derive it after every tool call. Only for
+    /// `provider=openai` on Chat Completions: the field is an extension that
+    /// vLLM-style servers with interleaved-thinking templates accept. Default
+    /// off; set via `BUZZ_AGENT_REPLAY_REASONING=1`.
+    pub replay_reasoning: bool,
     /// Emit Anthropic `cache_control` breakpoints on the stable prefix
     /// (tools + system prompt) and the rolling conversation tail. Default on;
     /// disable with `BUZZ_AGENT_PROMPT_CACHING=0`. Consulted on every route that
@@ -753,6 +780,8 @@ impl Config {
             thinking_summary: parse_thinking_summary(
                 env("BUZZ_AGENT_THINKING_SUMMARY").as_deref(),
             )?,
+            temperature: parse_temperature(env("BUZZ_AGENT_TEMPERATURE").as_deref())?,
+            replay_reasoning: parse_env("BUZZ_AGENT_REPLAY_REASONING", 0u8)? != 0,
             prompt_caching: parse_env("BUZZ_AGENT_PROMPT_CACHING", 1u8)? != 0,
         };
         cfg.validate()?;
@@ -805,6 +834,8 @@ impl Config {
             hints_enabled: false,
             thinking_effort: None,
             thinking_summary: ThinkingSummary::Auto,
+            temperature: None,
+            replay_reasoning: false,
             prompt_caching: false,
         }
     }
@@ -2017,6 +2048,18 @@ mod tests {
         cfg.tool_timeout = Duration::from_secs(1);
         cfg.mcp_init_timeout = Duration::from_secs(1);
         cfg
+    }
+
+    #[test]
+    fn temperature_is_optional_and_bounded() {
+        assert_eq!(parse_temperature(None), Ok(None));
+        assert_eq!(parse_temperature(Some(" ")), Ok(None));
+        assert_eq!(parse_temperature(Some("0")), Ok(Some(0.0)));
+        assert_eq!(parse_temperature(Some(" 0.6 ")), Ok(Some(0.6)));
+        for bad in ["-0.1", "2.1", "NaN", "warm"] {
+            let err = parse_temperature(Some(bad)).unwrap_err();
+            assert!(err.contains("BUZZ_AGENT_TEMPERATURE"), "{err}");
+        }
     }
 
     #[test]

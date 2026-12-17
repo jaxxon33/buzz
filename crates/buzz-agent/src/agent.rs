@@ -325,6 +325,11 @@ impl RunCtx<'_> {
         if self.original_task.is_none() {
             *self.original_task = Some(user_text.clone());
         }
+        // Here, not on every `HistoryItem::User`: steers, hook feedback and
+        // truncation recovery also push user items, but in the middle of a job.
+        self.history
+            .iter_mut()
+            .for_each(HistoryItem::clear_reasoning_content);
         self.history.push(HistoryItem::User(user_text));
 
         // Reset per-turn token accumulators for this prompt.
