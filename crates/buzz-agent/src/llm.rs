@@ -14,6 +14,7 @@ use crate::config::{
 };
 use crate::types::{
     AgentError, HistoryItem, LlmResponse, ProviderStop, ToolCall, ToolDef, ToolResultContent,
+    REASONING_CONTENT_KEY,
 };
 
 /// Databricks OAuth client_id — the public Databricks-published CLI client.
@@ -197,6 +198,16 @@ impl Llm {
         let result = result.map(|mut r| {
             if r.request_model.is_none() {
                 r.request_model = Some(effective_model.to_string());
+            }
+            // A truncated response is excluded: its thinking is incomplete and
+            // may be a runaway that should not be fed back.
+            if cfg.replay_reasoning
+                && cfg.provider == Provider::OpenAi
+                && r.reasoning_details.is_none()
+                && r.stop != ProviderStop::MaxTokens
+                && !r.reasoning.is_empty()
+            {
+                r.reasoning_details = Some(json!({ REASONING_CONTENT_KEY: r.reasoning }));
             }
             r
         });
@@ -774,6 +785,12 @@ fn openai_body(
                 if let Some(details) = reasoning_details.as_ref().filter(|v| v.is_array()) {
                     msg.insert("reasoning_details".into(), details.clone());
                 }
+                if let Some(reasoning) = reasoning_details
+                    .as_ref()
+                    .and_then(|d| d.get(REASONING_CONTENT_KEY))
+                {
+                    msg.insert(REASONING_CONTENT_KEY.into(), reasoning.clone());
+                }
                 if !tool_calls.is_empty() {
                     let calls: Vec<Value> = tool_calls
                         .iter()
@@ -824,6 +841,9 @@ fn openai_body(
         "max_completion_tokens": cfg.max_output_tokens, "messages": messages });
     if let Some(e) = effort {
         body["reasoning_effort"] = json!(e.openai_effort_str());
+    }
+    if let Some(t) = cfg.temperature {
+        body["temperature"] = json!(t);
     }
     if !tools_json.is_empty() {
         body["tools"] = Value::Array(tools_json);
@@ -2652,6 +2672,8 @@ mod tests {
             openai_api: OpenAiApi::Chat,
             hints_enabled: true,
             thinking_effort: None,
+            temperature: None,
+            replay_reasoning: false,
             thinking_summary: ThinkingSummary::Auto,
             prompt_caching: true,
         }

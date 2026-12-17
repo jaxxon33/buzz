@@ -153,6 +153,8 @@ Everything is environment variables. No flags, no config files. (We are a subpro
 | `DATABRICKS_TOKEN` | — | Optional static bearer escape hatch. If unset, Databricks uses browser OAuth + refresh cache. |
 | `BUZZ_AGENT_SYSTEM_PROMPT` | built-in | Inline system prompt. |
 | `BUZZ_AGENT_SYSTEM_PROMPT_FILE` | — | File path. Mutually exclusive with the above. |
+| `BUZZ_AGENT_TEMPERATURE` | — | Sampling temperature, `0`–`2`, for tool-loop requests on Chat Completions routes. Unset leaves the field out, so the server's default applies. |
+| `BUZZ_AGENT_REPLAY_REASONING` | `0` | `1` sends the model its own `reasoning_content` back on later rounds of the same prompt, and drops it when the next prompt starts. Only for provider=openai on Chat Completions, with a server whose template supports interleaved thinking. |
 | `BUZZ_AGENT_MAX_ROUNDS` | `0` | Tool-loop iteration cap. 0 = unlimited. |
 | `BUZZ_AGENT_MAX_OUTPUT_TOKENS` | `65536` | Desired per-call ceiling. Set this at or below the served model's output limit for each agent deployment. Proactive handoff is independently based on 90% of `BUZZ_AGENT_MAX_CONTEXT_TOKENS`. |
 | `BUZZ_AGENT_MAX_TOKEN_RECOVERIES` | `3` | Retries after a successful response is truncated at the output-token limit. `0` disables recovery; the finite value and `BUZZ_AGENT_MAX_ROUNDS` prevent infinite retries. |
