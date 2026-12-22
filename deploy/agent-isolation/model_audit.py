@@ -91,22 +91,38 @@ elif family == "cursor":
     for path in files(home + "/.cursor/acp-sessions", lambda n: n == "store.db"):
         db = sqlite3.connect("file:" + path + "?mode=ro", uri=True, timeout=5)
         try:
-            meta = db.execute("select value from meta limit 1").fetchone()[0]
-            if json.loads(bytes.fromhex(meta))["createdAt"] / 1000 < since:
+            row = db.execute("select value from meta limit 1").fetchone()
+            if not row:                       # just created, nothing ran yet
                 continue
-            for (blob,) in db.execute("select data from blobs"):
-                blob = blob if isinstance(blob, bytes) else str(blob).encode()
-                for name in re.findall(rb'"modelName":"([^"]{1,120})"', blob):
-                    runs[name.decode(), None] += 1
+            # Replies carry no time. A session older than the period counts by
+            # its last reply only: the file changed since, the rest may be old.
+            older = json.loads(bytes.fromhex(row[0])).get("createdAt", 0) / 1000 < since
+            replies = []
+            for (blob,) in db.execute("select data from blobs order by rowid"):
+                try:
+                    item = json.loads(blob)
+                except ValueError:            # binary index blobs
+                    continue
+                # Only the reply's own metadata: files and prompts can hold
+                # the same words as text.
+                if not isinstance(item, dict) or item.get("role") != "assistant":
+                    continue
+                parts = [p for p in item.get("content") or [] if isinstance(p, dict)]
+                names = {((p.get("providerOptions") or {}).get("cursor") or {}).get("modelName")
+                         for p in [item, *parts]} - {None}
+                replies += sorted(names)
+            for name in replies[-1:] if older else replies:
+                runs[name, None] += 1
         finally:
             db.close()
 elif family == "agy":
     # Helper conversations have transcripts too, on models agy picks itself.
-    # The server log names the sessions buzz-acp opened and set a model on.
+    # The server log names the sessions buzz-acp sent messages to. Matching on
+    # those, not on model switches, also catches a session never switched.
     ours = set()
     for path in files(home + "/.gemini", lambda n: n.startswith("acp-server-")):
         with open(path, errors="replace") as handle:
-            ours.update(re.findall(r"Switching model in session ([0-9a-f-]{36})", handle.read()))
+            ours.update(re.findall(r"Sending user message to conversation ([0-9a-f-]{36})", handle.read()))
     for path in files(home + "/.gemini", lambda n: n == "transcript.jsonl"):
         if not ours.intersection(path.split("/")):
             continue

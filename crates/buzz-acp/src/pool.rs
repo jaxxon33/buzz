@@ -2208,17 +2208,20 @@ async fn apply_startup_effort(
 
     match result {
         Ok(Ok(reply)) => {
-            if let Some(reported) =
-                reported_config_value(&reply, "thought_level").filter(|v| *v != value)
-            {
-                return Err(AcpError::SettingUnapplied {
-                    setting: "effort",
-                    reason: format!("the adapter reports `{reported}` instead"),
-                    wanted: value,
-                });
+            match reported_config_value(&reply, "thought_level") {
+                Some(reported) if reported != value => {
+                    return Err(AcpError::SettingUnapplied {
+                        setting: "effort",
+                        reason: format!("the adapter reports `{reported}` instead"),
+                        wanted: value,
+                    });
+                }
+                Some(_) => {}
+                None => tracing::info!(
+                    "effort {value} unverified: the adapter does not report its effort"
+                ),
             }
             tracing::info!(
-                target: "pool::effort",
                 "applied startup effort {value} via configId={config_id} on session {session_id}"
             );
             Ok(Some(StartupEffort { config_id, value }))
@@ -5682,22 +5685,23 @@ pub(crate) async fn reaction_add(rest: &crate::relay::RestClient, event_id: &str
 /// Best-effort: post a visible failure notice (kind:9) to a channel after a
 /// batch is dead-lettered. Replies into the thread of `thread_tags` when the
 /// triggering event was threaded. Errors are logged and swallowed — the
-/// notice must never take down the main loop.
+/// notice must never take down the main loop. Returns whether the relay took it.
 pub(crate) async fn post_failure_notice(
     rest: &crate::relay::RestClient,
     channel_id: Uuid,
     thread_tags: &ThreadTags,
     content: &str,
-) {
+) -> bool {
     let Some(event) = build_failure_notice_event(&rest.keys, channel_id, thread_tags, content)
     else {
-        return;
+        return false;
     };
     match tokio::time::timeout(Duration::from_secs(5), rest.submit_event(&event)).await {
-        Ok(Ok(_)) => {}
+        Ok(Ok(_)) => return true,
         Ok(Err(e)) => tracing::warn!(channel = %channel_id, "failure notice failed: {e}"),
         Err(_) => tracing::warn!(channel = %channel_id, "failure notice timed out"),
     }
+    false
 }
 
 /// Build the signed failure-notice event published by [`post_failure_notice`].

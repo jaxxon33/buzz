@@ -1,6 +1,7 @@
 """The audit must flag a wrong model and stay quiet about everything else."""
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -67,11 +68,41 @@ class Collect(unittest.TestCase):
             for name, content in files.items():
                 path = Path(home, name)
                 path.parent.mkdir(parents=True, exist_ok=True)
+                if isinstance(content, tuple):
+                    self.cursor_store(path, *content)
+                    continue
                 path.write_text(content if isinstance(content, str)
                                 else ''.join(json.dumps(line) + '\n' for line in content))
             out = subprocess.run([sys.executable, '-', family, str(since)], input=model_audit.COLLECT,
                                  env={'HOME': home}, capture_output=True, text=True, check=True)
         return json.loads(out.stdout)
+
+    @staticmethod
+    def cursor_store(path, created, items):
+        db = sqlite3.connect(path)
+        db.execute('CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB)')
+        db.execute('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)')
+        if created is not None:
+            db.execute('INSERT INTO meta VALUES (0, ?)', (json.dumps({'createdAt': created * 1000}).encode().hex(),))
+        for index, item in enumerate(items):
+            data = item if isinstance(item, bytes) else json.dumps(item).encode()
+            db.execute('INSERT INTO blobs VALUES (?, ?)', (f'{99 - index}', data))
+        db.commit()
+        db.close()
+
+    def test_cursor_reads_reply_metadata_only(self):
+        def reply(model):
+            return {'role': 'assistant', 'content': [
+                {'type': 'tool-call', 'providerOptions': {'cursor': {'modelName': model}}}]}
+        quoted = {'role': 'tool', 'content': [{'text': '"modelName":"gpt-9"', 'modelName': 'gpt-9'}]}
+        said = {'role': 'assistant', 'content': [{'type': 'text', 'text': '"modelName":"gpt-9"'}]}
+        found = self.collect('cursor', {
+            '.cursor/acp-sessions/new/store.db': (2000, [
+                quoted, said, b'\x0a\xff"modelName":"gpt-9"', reply('grok-4.7-high-fast'), reply('grok-4.7-high-fast')]),
+            '.cursor/acp-sessions/older/store.db': (500, [reply('grok-4.6-high-fast'), reply('grok-4.7-low-fast')]),
+            '.cursor/acp-sessions/empty/store.db': (None, []),
+        }, since=1000)
+        self.assertEqual(sorted(found['runs']), [['grok-4.7-high-fast', None, 2], ['grok-4.7-low-fast', None, 1]])
 
     def test_claude_ignores_probes_subagents_and_old_turns(self):
         def turn(model, when='2026-12-22T10:00:00Z', **extra):
@@ -99,7 +130,7 @@ class Collect(unittest.TestCase):
         def reply(model):
             return [{'type': 'PLANNER_RESPONSE', 'model': model, 'created_at': '2026-12-22T10:00:00Z'}]
         found = self.collect('agy', {
-            '.gemini/log/acp-server-1.log': f'Switching model in session {ours} to: Gemini Neon (High)\n',
+            '.gemini/log/acp-server-1.log': f'Sending user message to conversation {ours}\n',
             f'.gemini/brain/{ours}/.system_generated/logs/transcript.jsonl': reply('gemini-4-neon-high'),
             f'.gemini/brain/{helper}/.system_generated/logs/transcript.jsonl': reply('gemini-4-hydrogen')})
         self.assertEqual(found['runs'], [['gemini-4-neon-high', None, 1]])

@@ -5279,16 +5279,18 @@ fn spawn_setting_alert(
         "⚠️ I'm paused: my {setting} is set to `{wanted}`, but {reason}. \
         I'm refusing jobs until the setting is fixed."
     );
-    {
-        let mut alerted = ALERTED.lock().unwrap_or_else(|e| e.into_inner());
-        if alerted.contains(&content) {
-            return;
-        }
-        alerted.push(content.clone());
+    let alerted = || ALERTED.lock().unwrap_or_else(|e| e.into_inner());
+    if alerted().contains(&content) {
+        return;
     }
+    alerted().push(content.clone());
     let rest = rest.clone();
     tokio::spawn(async move {
-        pool::post_failure_notice(&rest, channel, &queue::ThreadTags::default(), &content).await;
+        let threads = queue::ThreadTags::default();
+        if !pool::post_failure_notice(&rest, channel, &threads, &content).await {
+            // Not delivered (relay hiccup, not a member): try again next time.
+            alerted().retain(|sent| *sent != content);
+        }
     });
 }
 
@@ -13373,6 +13375,56 @@ mod error_outcome_emission_tests {
         assert!(notice
             .content
             .contains("provider's usage quota is exhausted"));
+    }
+
+    #[tokio::test]
+    async fn setting_alert_is_sent_once_and_again_only_if_undelivered() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rest = relay::RestClient {
+            http: reqwest::Client::new(),
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            keys: Keys::generate(),
+            auth_tag_json: None,
+        };
+        let mut config = test_config();
+        config.alert_channel = Some(uuid::Uuid::new_v4());
+        let alert =
+            || spawn_setting_alert(Some(&rest), &config, "model", "alert-test", "it is a test");
+        let answer = |status: &'static str| {
+            let listener = &listener;
+            async move {
+                let (mut socket, _) =
+                    tokio::time::timeout(Duration::from_secs(3), listener.accept())
+                        .await
+                        .expect("an alert must be posted")
+                        .unwrap();
+                let mut request = vec![0; 16 * 1024];
+                let _ = socket.read(&mut request).await.unwrap();
+                socket
+                    .write_all(
+                        format!("HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}")
+                            .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+
+        alert();
+        answer("403 Forbidden").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        alert();
+        answer("200 OK").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        alert();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), listener.accept())
+                .await
+                .is_err(),
+            "a delivered alert is not repeated"
+        );
     }
 
     #[tokio::test]
