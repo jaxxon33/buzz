@@ -221,6 +221,28 @@ Audit shared credentials and old copies now; rotate affected credentials only
 after removing the old shared access. Existing backups also need that treatment.
 
 
+## Model and effort settings
+
+Set the model with `BUZZ_ACP_MODEL` and the effort with `BUZZ_ACP_EFFORT_LEVEL`
+in the agent's env file. Leave the effort out where it is part of the model name
+(agy, Cursor) and use the full name the CLI lists there.
+
+`buzz-acp` applies both to every new session and reads back what the adapter
+reports. If they differ, or the adapter rejects them, the turn is refused with a
+note in the thread and one alert in `BUZZ_ACP_ALERT_CHANNEL`. The agent must be a
+member of that channel.
+
+Check a setting before restarting an agent. This opens a throwaway session and
+makes no model call:
+
+```bash
+docker exec -e BUZZ_ACP_MODEL=opus -e BUZZ_ACP_EFFORT_LEVEL=high \
+  buzz-isolated-<agent> /opt/buzz/bin/buzz-acp models --check
+```
+
+`model_audit.py` is the independent check: it compares what each CLI logged for
+real Buzz sessions with the settings. Run it daily and after any update.
+
 ## Fizz
 
 Use `--agent fizz` before the `build`, `activate`, `run` or `rollback` command.

@@ -5262,6 +5262,38 @@ fn spawn_failure_notice(
     });
 }
 
+/// Post one alert per distinct fault to the configured alert channel. Refused
+/// turns repeat with every message, so only the first is worth an alert.
+fn spawn_setting_alert(
+    rest_client: Option<&relay::RestClient>,
+    config: &Config,
+    setting: &str,
+    wanted: &str,
+    reason: &str,
+) {
+    static ALERTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let (Some(rest), Some(channel)) = (rest_client, config.alert_channel) else {
+        return;
+    };
+    let content = format!(
+        "⚠️ I'm paused: my {setting} is set to `{wanted}`, but {reason}. \
+        I'm refusing jobs until the setting is fixed."
+    );
+    let alerted = || ALERTED.lock().unwrap_or_else(|e| e.into_inner());
+    if alerted().contains(&content) {
+        return;
+    }
+    alerted().push(content.clone());
+    let rest = rest.clone();
+    tokio::spawn(async move {
+        let threads = queue::ThreadTags::default();
+        if !pool::post_failure_notice(&rest, channel, &threads, &content).await {
+            // Not delivered (relay hiccup, not a member): try again next time.
+            alerted().retain(|sent| *sent != content);
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_prompt_result(
     pool: &mut AgentPool,
@@ -5421,6 +5453,26 @@ fn handle_prompt_result(
                 // turn. Never rerun tools/model merely to retry publication.
                 spawn_failure_notice(rest_client, &batch,
                     "⚠️ I couldn't confirm delivery of a reply. The turn was not marked successful; please retry or contact the agent owner.".to_string());
+            } else if let PromptOutcome::Error(acp::AcpError::SettingUnapplied {
+                setting,
+                wanted,
+                reason,
+            }) = &result.outcome
+            {
+                // A missed or rejected pin cannot be repaired by retrying, and
+                // running the adapter's own model is the failure this exists
+                // to prevent.
+                tracing::warn!(
+                    channel_id = %batch.channel_id,
+                    events = batch.events.len(),
+                    "dead-lettering batch immediately — configured {setting} `{wanted}` was not applied ({reason})"
+                );
+                let content = format!(
+"⚠️ I didn't start this job: my {setting} is set to `{wanted}`, but {reason}. \
+                    I stopped rather than run on the wrong settings. Fix the setting, then re-send."
+                );
+                spawn_setting_alert(rest_client, config, setting, wanted, reason);
+                spawn_failure_notice(rest_client, &batch, content);
             } else if matches!(&result.outcome, PromptOutcome::Error(e) if is_auth_error(e)) {
                 // Auth errors are non-retryable: the token won't self-repair
                 // between retries, so requeueing only wastes attempt slots and
@@ -6405,6 +6457,29 @@ async fn run_models(args: ModelsArgs) -> Result<()> {
             std::process::exit(1);
         }
     };
+
+    if args.check {
+        let (model, effort) = (args.model.as_deref(), args.effort_level.as_deref());
+        let checked = pool::check_settings(
+            &mut client,
+            &session_resp.session_id,
+            session_resp.raw,
+            model,
+            effort,
+        )
+        .await;
+        client.shutdown().await;
+        if let Err(e) = checked {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+        println!(
+            "ok: model={} effort={}",
+            model.unwrap_or("(not set)"),
+            effort.unwrap_or("(not set)")
+        );
+        return Ok(());
+    }
 
     // Extract agent info from initialize response.
     // ACP spec uses "serverInfo" (MCP heritage); some agents may use "agentInfo".
@@ -10188,6 +10263,7 @@ mod build_mcp_servers_tests {
             memory_enabled: false,
             model: None,
             effort_level: None,
+            alert_channel: None,
             session_title: None,
             permission_mode: config::PermissionMode::BypassPermissions,
             respond_to: config::RespondTo::Anyone,
@@ -11326,6 +11402,7 @@ mod error_outcome_emission_tests {
             memory_enabled: false,
             model: None,
             effort_level: None,
+            alert_channel: None,
             session_title: None,
             permission_mode: config::PermissionMode::BypassPermissions,
             respond_to: config::RespondTo::Anyone,
@@ -13298,6 +13375,81 @@ mod error_outcome_emission_tests {
         assert!(notice
             .content
             .contains("provider's usage quota is exhausted"));
+    }
+
+    #[tokio::test]
+    async fn setting_alert_is_sent_once_and_again_only_if_undelivered() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rest = relay::RestClient {
+            http: reqwest::Client::new(),
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            keys: Keys::generate(),
+            auth_tag_json: None,
+        };
+        let mut config = test_config();
+        config.alert_channel = Some(uuid::Uuid::new_v4());
+        let alert =
+            || spawn_setting_alert(Some(&rest), &config, "model", "alert-test", "it is a test");
+        let answer = |status: &'static str| {
+            let listener = &listener;
+            async move {
+                let (mut socket, _) =
+                    tokio::time::timeout(Duration::from_secs(3), listener.accept())
+                        .await
+                        .expect("an alert must be posted")
+                        .unwrap();
+                let mut request = vec![0; 16 * 1024];
+                let _ = socket.read(&mut request).await.unwrap();
+                socket
+                    .write_all(
+                        format!("HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}")
+                            .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+
+        alert();
+        answer("403 Forbidden").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        alert();
+        answer("200 OK").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        alert();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), listener.accept())
+                .await
+                .is_err(),
+            "a delivered alert is not repeated"
+        );
+    }
+
+    #[tokio::test]
+    async fn unapplied_setting_posts_threaded_notice_without_retrying() {
+        let root = "cc".repeat(32);
+        let (notice, rest, _) = capture_terminal_failure_notice(
+            crate::edit_routing::test_support::message(Some(&root)),
+            None,
+            serde_json::json!([]),
+            AcpError::SettingUnapplied {
+                setting: "model",
+                wanted: "claude-opus-5-6".into(),
+                reason: "the adapter reports `sonnet` instead".into(),
+            },
+            "error",
+            None,
+        )
+        .await;
+        notice.verify().unwrap();
+        assert_eq!(notice.pubkey, rest.keys.public_key());
+        assert_eq!(queue::parse_thread_tags(&notice).root_event_id, Some(root));
+        assert_eq!(
+            notice.content,
+            "⚠️ I didn't start this job: my model is set to `claude-opus-5-6`, but the adapter reports `sonnet` instead. I stopped rather than run on the wrong settings. Fix the setting, then re-send."
+        );
     }
 
     #[tokio::test]

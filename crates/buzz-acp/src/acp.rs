@@ -127,6 +127,15 @@ pub enum AcpError {
         code: Option<i64>,
         detail: Option<String>,
     },
+
+    /// A configured model or effort is not what the session is running. The
+    /// turn must stop: continuing would answer on settings nobody chose.
+    #[error("configured {setting} `{wanted}` was not applied ({reason})")]
+    SettingUnapplied {
+        setting: &'static str,
+        wanted: String,
+        reason: String,
+    },
 }
 
 /// Decode the adapter's JSON-RPC error before reducing it to a display message.
@@ -2564,6 +2573,116 @@ pub fn resolve_model_switch_method(
     None
 }
 
+/// The `currentValue` of the first `category` option in a `configOptions` reply.
+pub fn reported_config_value<'a>(result: &'a serde_json::Value, category: &str) -> Option<&'a str> {
+    result["configOptions"]
+        .as_array()?
+        .iter()
+        .find(|opt| opt["category"].as_str() == Some(category))?["currentValue"]
+        .as_str()
+}
+
+/// The `configOptions` request for a model the adapter does not advertise.
+///
+/// Adapters accept names they do not list: claude-agent-acp advertises `opus`
+/// but resolves `claude-opus-5-6` to it. The adapter decides, and the caller
+/// must confirm the answer with [`check_model_readback`]. `None` when there is
+/// no model option to ask through.
+pub fn unlisted_model_switch_method(
+    session_new_result: &serde_json::Value,
+    desired_model: &str,
+) -> Option<ModelSwitchMethod> {
+    extract_model_config_options(session_new_result)
+        .iter()
+        .find_map(|opt| {
+            opt.get("configId")
+                .or_else(|| opt.get("id"))
+                .and_then(|v| v.as_str())
+        })
+        .map(|config_id| ModelSwitchMethod::ConfigOption {
+            config_id: config_id.to_string(),
+            option_value: desired_model.to_string(),
+        })
+}
+
+/// What an adapter's reply says about the model it is now running.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ModelReadback {
+    /// The reply names the requested model.
+    Confirmed,
+    /// The reply names the right family but gives no version to compare.
+    FamilyOnly(String),
+    /// The reply carries no model at all.
+    Missing,
+    /// The reply names a different model.
+    Mismatch(String),
+}
+
+/// Compare the model an adapter reports after a switch with the one requested.
+///
+/// Exact equality is the rule. Two spellings also count:
+/// - agy splits `gemini-4-neon-high` into model `gemini-4-neon` + effort `high`;
+/// - claude-agent-acp reports a version-less alias (`opus`), accepted only when
+///   every word of it is in the request. The alias's display name (`Opus 5.6`)
+///   then has to carry the requested version, so an alias that has moved to
+///   another version is a mismatch.
+pub fn check_model_readback(result: &serde_json::Value, requested: &str) -> ModelReadback {
+    let Some(reported) = reported_config_value(result, "model") else {
+        return ModelReadback::Missing;
+    };
+    if reported == requested {
+        return ModelReadback::Confirmed;
+    }
+    if reported_config_value(result, "thought_level")
+        .is_some_and(|effort| requested == format!("{reported}-{effort}"))
+    {
+        return ModelReadback::Confirmed;
+    }
+
+    let words = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect()
+    };
+    // Short numbers are version parts; longer ones are release dates.
+    let version = |s: &str| -> Vec<String> {
+        words(s)
+            .into_iter()
+            .filter(|w| w.len() <= 3 && w.bytes().all(|b| b.is_ascii_digit()))
+            .collect()
+    };
+    let requested_words = words(requested);
+    let alias = words(reported);
+    let is_alias = !alias.is_empty()
+        && !reported.bytes().any(|b| b.is_ascii_digit())
+        && alias.iter().all(|w| requested_words.contains(w));
+    if !is_alias {
+        return ModelReadback::Mismatch(reported.to_string());
+    }
+
+    let wanted_version = version(requested);
+    if wanted_version.is_empty() {
+        return ModelReadback::Confirmed;
+    }
+    let display_name = extract_model_config_options(result)
+        .iter()
+        .filter_map(|opt| opt["options"].as_array())
+        .flatten()
+        .find(|opt| opt["value"].as_str() == Some(reported))
+        .and_then(|opt| opt["name"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    let running_version = version(&display_name);
+    if running_version.is_empty() {
+        ModelReadback::FamilyOnly(reported.to_string())
+    } else if running_version == wanted_version {
+        ModelReadback::Confirmed
+    } else {
+        ModelReadback::Mismatch(display_name)
+    }
+}
+
 /// Whether `desired_model` appears in pre-extracted catalog halves.
 ///
 /// Mirrors [`resolve_model_switch_method`]'s match, but operates on the
@@ -3171,6 +3290,92 @@ mod tests {
     fn extract_model_state_none_when_absent() {
         let result = serde_json::json!({ "sessionId": "sess-1" });
         assert!(super::extract_model_state(&result).is_none());
+    }
+
+    fn readback(model: &str, name: &str, effort: Option<&str>, wanted: &str) -> ModelReadback {
+        let mut options = vec![serde_json::json!({
+            "id": "model", "category": "model", "currentValue": model,
+            "options": [{"value": model, "name": name}],
+        })];
+        if let Some(effort) = effort {
+            options.push(serde_json::json!({
+                "id": "effort", "category": "thought_level", "currentValue": effort,
+            }));
+        }
+        check_model_readback(&serde_json::json!({ "configOptions": options }), wanted)
+    }
+
+    #[test]
+    fn model_readback_accepts_only_the_requested_model() {
+        use ModelReadback::*;
+        let cases = [
+            // (reported, display name, effort, requested, expected)
+            ("opus", "Opus 5.6", None, "opus", Confirmed),
+            ("opus", "Opus 5.6", None, "claude-opus-5-6", Confirmed),
+            (
+                "opus",
+                "Opus 5.5",
+                None,
+                "claude-opus-5-6",
+                Mismatch("Opus 5.5".into()),
+            ),
+            (
+                "opus",
+                "Opus",
+                None,
+                "claude-opus-5-6",
+                FamilyOnly("opus".into()),
+            ),
+            (
+                "sonnet",
+                "Sonnet 5.6",
+                None,
+                "claude-opus-5-6",
+                Mismatch("sonnet".into()),
+            ),
+            (
+                "default",
+                "Default",
+                None,
+                "claude-opus-5-6",
+                Mismatch("default".into()),
+            ),
+            (
+                "gemini-4-neon",
+                "Gemini Neon",
+                Some("high"),
+                "gemini-4-neon-high",
+                Confirmed,
+            ),
+            (
+                "gemini-4-neon",
+                "Gemini Neon",
+                Some("low"),
+                "gemini-4-neon-high",
+                Mismatch("gemini-4-neon".into()),
+            ),
+            (
+                "gpt-5",
+                "GPT-5",
+                None,
+                "gpt-5-mini",
+                Mismatch("gpt-5".into()),
+            ),
+            (
+                "grok-4.7[reasoning_effort=high,fast=true]",
+                "grok-4.7",
+                None,
+                "grok-4.7[reasoning_effort=high,fast=false]",
+                Mismatch("grok-4.7[reasoning_effort=high,fast=true]".into()),
+            ),
+        ];
+        for (model, name, effort, wanted, expected) in cases {
+            assert_eq!(readback(model, name, effort, wanted), expected, "{wanted}");
+        }
+        assert_eq!(
+            check_model_readback(&serde_json::json!({}), "opus"),
+            Missing
+        );
     }
 
     #[test]
