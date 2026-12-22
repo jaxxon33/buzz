@@ -668,3 +668,31 @@ fn launch_prefix_wraps_the_shipped_local_task_entrypoint() {
         .iter()
         .any(|message| message["method"] == "session/prompt"));
 }
+
+/// `models --check` confirms settings without a relay, a key or a prompt.
+#[test]
+fn models_check_reports_whether_the_settings_apply() {
+    for (model, effort, ok) in [
+        ("chosen", "high", true),
+        ("absent", "high", false),
+        ("chosen", "absurd", false),
+    ] {
+        let f = Fixture::new();
+        let output = Command::new(env!("CARGO_BIN_EXE_buzz-acp"))
+            .args(["models", "--check", "--agent-command", "python3"])
+            .arg("--agent-args")
+            .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/task_agent.py"))
+            .env("TASK_AGENT_LOG", f.dir.join("wire.jsonl"))
+            .env("BUZZ_ACP_MODEL", model)
+            .env("BUZZ_ACP_EFFORT_LEVEL", effort)
+            // The fixture logs this key; `models` has no Buzz identity to set it.
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "nostr.keyfile")
+            .env("GIT_CONFIG_VALUE_0", "none")
+            .current_dir(&f.dir)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), ok, "{model}/{effort}: {output:?}");
+        assert!(f.wire().iter().all(|v| v["method"] != "session/prompt"));
+    }
+}

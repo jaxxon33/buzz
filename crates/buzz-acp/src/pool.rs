@@ -30,9 +30,11 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::acp::{
-    extract_model_config_options, extract_model_state, extract_thought_level_config_id,
-    model_in_catalog, resolve_model_switch_method, AcpClient, AcpError, EnvVar, McpServer,
-    ModelSwitchMethod, StopReason, SystemPromptTransport, BUZZ_PI_ACP_NAME,
+    check_model_readback, extract_model_config_options, extract_model_state,
+    extract_thought_level_config_id, model_in_catalog, reported_config_value,
+    resolve_model_switch_method, unlisted_model_switch_method, AcpClient, AcpError, EnvVar,
+    McpServer, ModelReadback, ModelSwitchMethod, StopReason, SystemPromptTransport,
+    BUZZ_PI_ACP_NAME,
 };
 use crate::config::{compose_scoped_session_title, DedupMode, PermissionMode};
 use crate::observer;
@@ -1703,9 +1705,10 @@ async fn create_session_and_apply_model(
     //                   model. Effort resolution and the Desktop capture both
     //                   read it so they converge on the model the session is
     //                   actually running, not the pre-switch default.
-    //   `None`        → no switch, or the adapter rejected/does-not-know the
-    //                   model; the session/new snapshot is cached as-is and
-    //                   `switch_succeeded` stays false.
+    //   `None`        → no desired model. A catalog miss or an adapter
+    //                   rejection returns `Err(AcpError::SettingUnapplied)`
+    //                   before this value is used, so the turn never runs
+    //                   on the adapter's own model.
     let post_switch_snapshot: Option<serde_json::Value> = if let Some(ref desired) =
         agent.desired_model
     {
@@ -1715,11 +1718,33 @@ async fn create_session_and_apply_model(
         // taking it here keeps a leftover flag from firing a spurious success
         // on some later unrelated session.
         let pending_ack = std::mem::take(&mut agent.desired_model_pending_ack);
-        match resolve_model_switch_method(&resp.raw, desired) {
+        // Not advertised is not the same as not accepted: ask the adapter, then
+        // hold it to its own read-back below.
+        let listed = resolve_model_switch_method(&resp.raw, desired);
+        let is_listed = listed.is_some();
+        match listed.or_else(|| unlisted_model_switch_method(&resp.raw, desired)) {
             Some(method) => {
                 match apply_model_switch(&mut agent.acp, &resp.session_id, desired, &method).await?
                 {
                     ModelSwitchOutcome::Applied(switch_result) => {
+                        if let Err(reason) =
+                            accept_model_readback(&switch_result, desired, is_listed)
+                        {
+                            agent.acp.observe(
+                                "control_result",
+                                serde_json::json!({
+                                    "type": "switch_model",
+                                    "status": "failure",
+                                    "modelId": desired,
+                                    "requestId": agent.desired_model_request_id,
+                                }),
+                            );
+                            return Err(AcpError::SettingUnapplied {
+                                setting: "model",
+                                wanted: desired.clone(),
+                                reason,
+                            });
+                        }
                         // The adapter rebuilds `session.configOptions` for the
                         // target model and echoes them here. Refresh capabilities
                         // from that authoritative snapshot when present so the
@@ -1760,11 +1785,10 @@ async fn create_session_and_apply_model(
                         Some(switch_result)
                     }
                     ModelSwitchOutcome::Rejected => {
-                        // The adapter explicitly rejected the switch: the session
-                        // is still on its default model. Surface a terminal
-                        // failure so the Desktop ModelPicker rejects the live pick
-                        // instead of falsely reporting success, and preserve the
-                        // pre-switch capabilities the session is really running.
+                        // The adapter rejected the switch, so this session is
+                        // still on its default model. Tell Desktop the pick
+                        // failed, then refuse the turn. Continuing would answer
+                        // on a model nobody configured.
                         agent.acp.observe(
                             "control_result",
                             serde_json::json!({
@@ -1777,19 +1801,21 @@ async fn create_session_and_apply_model(
                                 "requestId": agent.desired_model_request_id,
                             }),
                         );
-                        None
+                        return Err(AcpError::SettingUnapplied {
+                            setting: "model",
+                            wanted: desired.clone(),
+                            reason: "the adapter rejected it".into(),
+                        });
                     }
                 }
             }
             None => {
                 tracing::warn!(
-                    target: "pool::model",
-                    "desired model {desired} not found in agent's available models — proceeding with agent default"
+                    "desired model {desired} not found in agent's available models — refusing the turn"
                 );
                 // Surface the miss so the desktop ModelPicker can reject a live
-                // pick rather than silently no-op. On the busy path the turn has
-                // already been cancelled+requeued by the time we get here, so the
-                // turn restarts on the unchanged model and the user is told no.
+                // pick. The turn itself stops: the requeued session must not
+                // run on the adapter's own model.
                 agent.acp.observe(
                     "control_result",
                     serde_json::json!({
@@ -1800,7 +1826,11 @@ async fn create_session_and_apply_model(
                         "requestId": agent.desired_model_request_id,
                     }),
                 );
-                None
+                return Err(AcpError::SettingUnapplied {
+                    setting: "model",
+                    wanted: desired.clone(),
+                    reason: "it is not in the agent's available models".into(),
+                });
             }
         }
     } else {
@@ -1817,26 +1847,33 @@ async fn create_session_and_apply_model(
     // the session is actually running; computed BEFORE the capture emission so
     // the cached configOptions tell the truth about the running session.
     let effort_snapshot = post_switch_snapshot.as_ref().unwrap_or(&resp.raw);
-    let effort_outcome = apply_startup_effort(agent, effort_snapshot, &resp.session_id).await?;
+    let effort_outcome = apply_startup_effort(
+        &mut agent.acp,
+        agent.startup_effort.as_deref(),
+        effort_snapshot,
+        &resp.session_id,
+    )
+    .await?;
 
     // Emit session config for desktop consumption (config bridge tier 1b).
-    // Emitted AFTER desired_model resolution so the desktop caches the
-    // post-switch state. modelOverridden reflects whether the switch actually
-    // applied — false on the rejected/unsupported arms so the panel doesn't show
-    // a stale override badge.
+    // Emitted only after a desired model is absent or applied. A catalog miss
+    // or an adapter rejection returns before this point, so the panel never
+    // caches a session that is about to be refused. modelOverridden is true
+    // only when the switch actually applied.
     //
     // configOptions come from the post-switch snapshot on a successful switch
     // (the target model's option set) and the session/new snapshot otherwise.
     // Truthful capture: after a successful effort application the snapshot still
     // carries the pre-set `currentValue`, so patch the applied option to the
-    // value the session is actually running. A rejected effort or a model with
-    // no `thought_level` option leaves the snapshot untouched.
+    // value the session is actually running. `apply_startup_effort` has already
+    // refused a rejected effort or one the adapter reports differently; a model
+    // with no `thought_level` option leaves the snapshot untouched.
     let config_options_for_cache = {
         let mut opts = effort_snapshot
             .get("configOptions")
             .cloned()
             .unwrap_or(serde_json::Value::Null);
-        if let Some(StartupEffortOutcome::Applied { config_id, value }) = &effort_outcome {
+        if let Some(StartupEffort { config_id, value }) = &effort_outcome {
             patch_config_option_current_value(&mut opts, config_id, value);
         }
         opts
@@ -1982,10 +2019,10 @@ enum ModelSwitchOutcome {
 /// Send the appropriate ACP model-switch request with a timeout.
 ///
 /// Transport-class errors propagate as `Err` so the caller respawns the agent
-/// rather than reuse a poisoned stdio stream. An application-level rejection is
-/// non-fatal but distinct from success: it returns [`ModelSwitchOutcome::Rejected`]
-/// so the caller preserves pre-switch capabilities and tells Desktop the pick
-/// failed instead of silently claiming the switch landed.
+/// rather than reuse a poisoned stdio stream. An application-level rejection
+/// returns [`ModelSwitchOutcome::Rejected`]. The caller refuses the turn so
+/// the session does not continue on the adapter default, and tells Desktop
+/// the pick failed.
 async fn apply_model_switch(
     acp: &mut AcpClient,
     session_id: &str,
@@ -2033,10 +2070,7 @@ async fn apply_model_switch(
         | Ok(Err(e @ AcpError::Timeout(_)))
         | Ok(Err(e @ AcpError::Protocol(_)))
         | Ok(Err(e @ AcpError::AgentExited)) => {
-            tracing::error!(
-                target: "pool::model",
-                "fatal error setting model {desired} via {method_label}: {e}"
-            );
+            tracing::error!("fatal error setting model {desired} via {method_label}: {e}");
             Err(e)
         }
         // Application-level errors (Json, etc.) — the adapter explicitly
@@ -2045,8 +2079,7 @@ async fn apply_model_switch(
         // the caller must preserve pre-switch capabilities here.
         Ok(Err(e)) => {
             tracing::warn!(
-                target: "pool::model",
-                "failed to set model {desired} via {method_label}: {e} — proceeding with agent default"
+                "failed to set model {desired} via {method_label}: {e} — refusing the turn"
             );
             Ok(ModelSwitchOutcome::Rejected)
         }
@@ -2054,7 +2087,6 @@ async fn apply_model_switch(
             // Outer timeout fired — the inner send_request may have left the
             // stream in an unknown state. Treat as transport error.
             tracing::error!(
-                target: "pool::model",
                 "model set via {method_label} timed out ({MODEL_SWITCH_TIMEOUT:?}) — treating as fatal"
             );
             Err(AcpError::Timeout(MODEL_SWITCH_TIMEOUT))
@@ -2062,57 +2094,134 @@ async fn apply_model_switch(
     }
 }
 
-/// Outcome of applying a worker's spawn-scoped startup effort at session creation.
+/// Decide whether the adapter's reply to a model switch lets the turn run.
 ///
-/// Drives truthful capture: only `Applied` patches the cached `currentValue`.
-/// `Rejected` (adapter refused) and the `None` return (model advertises no
-/// `thought_level` option, or no effort was configured) leave the session/new
-/// snapshot untouched so the panel reflects the session's real state.
-enum StartupEffortOutcome {
-    Applied { config_id: String, value: String },
-    Rejected,
+/// A named, different model never does. A reply that names no model is accepted
+/// for an advertised name (`session/set_model` returns `{}`), and refused for a
+/// name the adapter never listed, because nothing then vouches for it.
+fn accept_model_readback(
+    switch_result: &serde_json::Value,
+    desired: &str,
+    is_listed: bool,
+) -> Result<(), String> {
+    match check_model_readback(switch_result, desired) {
+        ModelReadback::Confirmed => Ok(()),
+        ModelReadback::FamilyOnly(reported) => {
+            tracing::warn!(
+                "model {desired} unverified: the adapter reports {reported} without a version"
+            );
+            Ok(())
+        }
+        ModelReadback::Missing if is_listed => {
+            tracing::info!("model {desired} unverified: the adapter does not report its model");
+            Ok(())
+        }
+        ModelReadback::Missing => {
+            Err("the adapter does not list it and did not confirm it".to_string())
+        }
+        ModelReadback::Mismatch(reported) => {
+            Err(format!("the adapter reports `{reported}` instead"))
+        }
+    }
+}
+
+/// Apply a model and effort to a throwaway session exactly as a real turn would,
+/// for `buzz-acp models --check`. Stricter than a turn in one way: an effort the
+/// model has no option for fails, because here someone is choosing the setting.
+pub(crate) async fn check_settings(
+    acp: &mut AcpClient,
+    session_id: &str,
+    session_new: serde_json::Value,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<(), AcpError> {
+    let unapplied = |setting, wanted: &str, reason: String| AcpError::SettingUnapplied {
+        setting,
+        wanted: wanted.to_string(),
+        reason,
+    };
+    let mut snapshot = session_new;
+    if let Some(model) = model {
+        let listed = resolve_model_switch_method(&snapshot, model);
+        let is_listed = listed.is_some();
+        let method = listed
+            .or_else(|| unlisted_model_switch_method(&snapshot, model))
+            .ok_or_else(|| {
+                unapplied(
+                    "model",
+                    model,
+                    "it is not in the agent's available models".into(),
+                )
+            })?;
+        snapshot = match apply_model_switch(acp, session_id, model, &method).await? {
+            ModelSwitchOutcome::Applied(result) => result,
+            ModelSwitchOutcome::Rejected => {
+                return Err(unapplied("model", model, "the adapter rejected it".into()))
+            }
+        };
+        accept_model_readback(&snapshot, model, is_listed)
+            .map_err(|reason| unapplied("model", model, reason))?;
+    }
+    if let Some(effort) = effort {
+        apply_startup_effort(acp, Some(effort), &snapshot, session_id)
+            .await?
+            .ok_or_else(|| unapplied("effort", effort, "this model has no effort option".into()))?;
+    }
+    Ok(())
+}
+
+/// A startup effort the adapter accepted, used to keep the capture truthful.
+struct StartupEffort {
+    config_id: String,
+    value: String,
 }
 
 /// Apply the worker's held `startup_effort` via `session/set_config_option`, if
 /// set and the current model advertises a `thought_level` option.
 ///
-/// Returns `Ok(None)` when there is nothing to apply (no configured effort, or
-/// the model has no `thought_level` option) or `Ok(Some(_))` describing whether
-/// the adapter accepted the value. Transport-class errors propagate as `Err` so
-/// the caller respawns the worker rather than reuse a poisoned stream — mirroring
-/// [`apply_model_switch`]'s classification. Application-level rejection is
-/// non-fatal: the session proceeds on the model's default effort.
+/// Returns `Ok(None)` when there is nothing to apply: no configured effort, or a
+/// model without an effort option (a live switch can land on one). A rejected
+/// effort, or a reply reporting another value, is [`AcpError::SettingUnapplied`]
+/// so the turn stops. Transport-class errors propagate so the caller respawns
+/// the worker rather than reuse a poisoned stream, as in [`apply_model_switch`].
 async fn apply_startup_effort(
-    agent: &mut OwnedAgent,
+    acp: &mut AcpClient,
+    startup_effort: Option<&str>,
     session_new_result: &serde_json::Value,
     session_id: &str,
-) -> Result<Option<StartupEffortOutcome>, AcpError> {
-    let Some(value) = agent.startup_effort.clone() else {
+) -> Result<Option<StartupEffort>, AcpError> {
+    let Some(value) = startup_effort.map(str::to_string) else {
         return Ok(None);
     };
     let Some(config_id) = extract_thought_level_config_id(session_new_result) else {
-        tracing::info!(
-            target: "pool::effort",
-            "startup effort {value} configured but model advertises no thought_level option — leaving agent default"
+        tracing::warn!(
+            "startup effort {value} configured but the model has no effort option — leaving agent default"
         );
         return Ok(None);
     };
 
-    let result = tokio::time::timeout(MODEL_SWITCH_TIMEOUT, async {
-        agent
-            .acp
-            .session_set_config_option(session_id, &config_id, &value)
-            .await
-    })
+    let result = tokio::time::timeout(
+        MODEL_SWITCH_TIMEOUT,
+        acp.session_set_config_option(session_id, &config_id, &value),
+    )
     .await;
 
     match result {
-        Ok(Ok(_)) => {
+        Ok(Ok(reply)) => {
+            if let Some(reported) =
+                reported_config_value(&reply, "thought_level").filter(|v| *v != value)
+            {
+                return Err(AcpError::SettingUnapplied {
+                    setting: "effort",
+                    reason: format!("the adapter reports `{reported}` instead"),
+                    wanted: value,
+                });
+            }
             tracing::info!(
                 target: "pool::effort",
                 "applied startup effort {value} via configId={config_id} on session {session_id}"
             );
-            Ok(Some(StartupEffortOutcome::Applied { config_id, value }))
+            Ok(Some(StartupEffort { config_id, value }))
         }
         // Transport-class errors may have corrupted the stdio stream — propagate
         // so the caller can respawn the agent instead of reusing a poisoned one.
@@ -2122,24 +2231,24 @@ async fn apply_startup_effort(
         | Ok(Err(e @ AcpError::Protocol(_)))
         | Ok(Err(e @ AcpError::AgentExited)) => {
             tracing::error!(
-                target: "pool::effort",
                 "fatal error applying startup effort {value} via configId={config_id}: {e}"
             );
             Err(e)
         }
-        // Application-level rejection (e.g. Json) — agent is fine, uses default effort.
+        // Application-level rejection (e.g. Json): the agent process is fine,
+        // but it would run at an effort nobody chose.
         Ok(Err(e)) => {
-            tracing::warn!(
-                target: "pool::effort",
-                "adapter rejected startup effort {value} via configId={config_id}: {e} — proceeding with agent default"
-            );
-            Ok(Some(StartupEffortOutcome::Rejected))
+            tracing::warn!("adapter rejected startup effort {value} via configId={config_id}: {e}");
+            Err(AcpError::SettingUnapplied {
+                setting: "effort",
+                wanted: value,
+                reason: "the adapter rejected it".into(),
+            })
         }
         Err(_) => {
             // Outer timeout fired — the inner send_request may have left the
             // stream in an unknown state. Treat as transport error.
             tracing::error!(
-                target: "pool::effort",
                 "startup effort {value} via configId={config_id} timed out ({MODEL_SWITCH_TIMEOUT:?}) — treating as fatal"
             );
             Err(AcpError::Timeout(MODEL_SWITCH_TIMEOUT))
@@ -11657,21 +11766,14 @@ done"#
         );
     }
 
-    #[tokio::test]
-    async fn test_rejected_effort_retains_captured_current_value() {
-        // Adapter answers the effort set with a JSON-RPC error → AgentError →
-        // application-level rejection: non-fatal, capture keeps the default.
-        let acp = spawn_effort_acp(
-            OPTS_WITH_EFFORT_DEFAULT_LOW,
-            r#""error":{"code":-32602,"message":"unsupported effort value"}"#,
-        )
-        .await;
+    async fn assert_effort_refused(effort_reply: &str, because: &str) {
+        let acp = spawn_effort_acp(OPTS_WITH_EFFORT_DEFAULT_LOW, effort_reply).await;
         let mut agent = effort_agent(acp, Some("high"));
         let obs = observer::ObserverHandle::in_process();
         agent.acp.set_observer(Some(obs.clone()), 0);
 
         let ctx = make_prompt_context_no_owner();
-        create_session_and_apply_model(
+        let err = create_session_and_apply_model(
             &mut agent,
             &ctx,
             None,
@@ -11684,14 +11786,40 @@ done"#
             },
         )
         .await
-        .expect("rejection is non-fatal; session creation still succeeds");
+        .expect_err("an unapplied effort must stop the turn");
+        match err {
+            AcpError::SettingUnapplied {
+                setting,
+                wanted,
+                reason,
+            } => {
+                assert_eq!((setting, wanted.as_str()), ("effort", "high"));
+                assert_eq!(reason, because);
+            }
+            other => panic!("expected SettingUnapplied, got {other:?}"),
+        }
+        assert!(obs
+            .snapshot()
+            .iter()
+            .all(|e| e.kind != "session_config_captured"));
+    }
 
-        let opts = captured_config_options(&obs);
-        assert_eq!(
-            effort_current_value(&opts).as_deref(),
-            Some("low"),
-            "a rejected effort must not falsify the capture — keep the running value"
-        );
+    #[tokio::test]
+    async fn test_rejected_effort_stops_the_turn() {
+        assert_effort_refused(
+            r#""error":{"code":-32602,"message":"unsupported effort value"}"#,
+            "the adapter rejected it",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_accepted_effort_reporting_another_value_stops_the_turn() {
+        assert_effort_refused(
+            r#""result":{"configOptions":[{"configId":"effort","category":"thought_level","currentValue":"low"}]}"#,
+            "the adapter reports `low` instead",
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -12117,9 +12245,9 @@ done"#
     #[tokio::test]
     async fn test_rejected_switch_preserves_capabilities_and_emits_failure() {
         // The adapter refuses the switch with a JSON-RPC error. The session is
-        // still on its default model: pre-switch capabilities survive, the
-        // capture reports modelOverridden false, and a terminal `failure`
-        // control_result tells Desktop the pick did not land.
+        // still on its default model: pre-switch capabilities survive, a
+        // terminal `failure` control_result tells Desktop the pick did not
+        // land, and the turn stops instead of answering on that default.
         let acp = spawn_switch_acp(
             OPTS_MODEL_A_AND_B,
             r#""error":{"code":-32602,"message":"model not accepted"}"#,
@@ -12130,7 +12258,7 @@ done"#
         agent.acp.set_observer(Some(obs.clone()), 0);
 
         let ctx = make_prompt_context_no_owner();
-        create_session_and_apply_model(
+        let err = create_session_and_apply_model(
             &mut agent,
             &ctx,
             None,
@@ -12143,7 +12271,18 @@ done"#
             },
         )
         .await
-        .expect("an application-level rejection is non-fatal");
+        .expect_err("a rejected model pin must stop the turn");
+        match err {
+            AcpError::SettingUnapplied {
+                wanted: model,
+                reason,
+                ..
+            } => {
+                assert_eq!(model, "model-b");
+                assert_eq!(reason, "the adapter rejected it");
+            }
+            other => panic!("expected SettingUnapplied, got {other:?}"),
+        }
 
         let caps = agent
             .model_capabilities
@@ -12155,10 +12294,11 @@ done"#
                 .any(|o| o["currentValue"] == "model-a"),
             "capabilities must still describe the default model the session runs"
         );
-        let cap = capture(&obs);
-        assert_eq!(
-            cap["modelOverridden"], false,
-            "a rejected switch must not claim an override"
+        assert!(
+            obs.snapshot()
+                .iter()
+                .all(|e| e.kind != "session_config_captured"),
+            "a refused turn must not cache a session that will not run"
         );
         let results = control_results(&obs);
         assert_eq!(results.len(), 1, "exactly one control_result on rejection");
@@ -12185,7 +12325,7 @@ done"#
         agent.acp.set_observer(Some(obs.clone()), 0);
 
         let ctx = make_prompt_context_no_owner();
-        create_session_and_apply_model(
+        let err = create_session_and_apply_model(
             &mut agent,
             &ctx,
             None,
@@ -12198,7 +12338,14 @@ done"#
             },
         )
         .await
-        .expect("an application-level rejection is non-fatal");
+        .expect_err("a rejected model pin must stop the turn");
+        assert!(
+            matches!(
+                &err,
+                AcpError::SettingUnapplied { reason, .. } if reason == "the adapter rejected it"
+            ),
+            "expected SettingUnapplied, got {err:?}"
+        );
 
         let results = control_results(&obs);
         assert_eq!(
@@ -12257,18 +12404,18 @@ done"#
         );
     }
 
-    #[tokio::test]
-    async fn test_unsupported_model_emits_unsupported_without_switch_rpc() {
-        // The desired model is absent from the session/new catalog: no switch
-        // RPC is sent, the capture reports no override, and an
-        // `unsupported_model` control_result rejects the live pick.
-        let acp = spawn_switch_acp(OPTS_MODEL_A_AND_B, r#""result":{"ok":true}"#).await;
-        let mut agent = switching_agent(acp, "model-z");
+    /// Start a session wanting `desired`, with a scripted reply to the switch.
+    async fn switch_to(
+        options: &str,
+        desired: &str,
+        reply: &str,
+    ) -> (Result<String, AcpError>, observer::ObserverHandle) {
+        let acp = spawn_switch_acp(options, reply).await;
+        let mut agent = switching_agent(acp, desired);
         let obs = observer::ObserverHandle::in_process();
         agent.acp.set_observer(Some(obs.clone()), 0);
-
         let ctx = make_prompt_context_no_owner();
-        create_session_and_apply_model(
+        let result = create_session_and_apply_model(
             &mut agent,
             &ctx,
             None,
@@ -12280,15 +12427,82 @@ done"#
                 channel_type: None,
             },
         )
-        .await
-        .expect("an unresolvable model is non-fatal");
+        .await;
+        (result, obs)
+    }
 
-        let cap = capture(&obs);
-        assert_eq!(cap["modelOverridden"], false);
-        let results = control_results(&obs);
+    fn assert_refused(
+        result: Result<String, AcpError>,
+        obs: &observer::ObserverHandle,
+        status: &str,
+        because: &str,
+    ) {
+        match result.expect_err("the turn must stop") {
+            AcpError::SettingUnapplied {
+                setting, reason, ..
+            } => {
+                assert_eq!(setting, "model");
+                assert_eq!(reason, because);
+            }
+            other => panic!("expected SettingUnapplied, got {other:?}"),
+        }
+        assert!(
+            obs.snapshot()
+                .iter()
+                .all(|e| e.kind != "session_config_captured"),
+            "a refused turn must not cache a session that will not run"
+        );
+        let results = control_results(obs);
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0]["status"], "unsupported_model");
-        assert_eq!(results[0]["modelId"], "model-z");
+        assert_eq!(results[0]["status"], status);
+    }
+
+    #[tokio::test]
+    async fn test_unsupported_model_without_a_model_option_is_refused() {
+        // Nothing to ask through: no switch RPC, `unsupported_model`, turn stops.
+        let (result, obs) = switch_to("[]", "model-z", r#""result":{"ok":true}"#).await;
+        assert_refused(
+            result,
+            &obs,
+            "unsupported_model",
+            "it is not in the agent's available models",
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unlisted_model_needs_the_adapter_to_confirm_it() {
+        let (result, obs) =
+            switch_to(OPTS_MODEL_A_AND_B, "model-z", r#""result":{"ok":true}"#).await;
+        assert_refused(
+            result,
+            &obs,
+            "failure",
+            "the adapter does not list it and did not confirm it",
+        );
+    }
+
+    /// The fault this guards against: `claude-opus-5-6` is not advertised, but
+    /// claude-agent-acp accepts it and reports the `opus` alias.
+    #[tokio::test]
+    async fn test_unlisted_model_runs_when_the_adapter_resolves_it() {
+        let options = r#"[{"id":"model","category":"model","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"opus","name":"Opus 5.6"}]}]"#;
+        let reply = r#""result":{"configOptions":[{"id":"model","category":"model","currentValue":"opus","options":[{"value":"default","name":"Default"},{"value":"opus","name":"Opus 5.6"}]}]}"#;
+        let (result, obs) = switch_to(options, "claude-opus-5-6", reply).await;
+        result.expect("a resolved alias runs");
+        assert_eq!(capture(&obs)["modelOverridden"], true);
+    }
+
+    /// The switch RPC succeeds, but the session stayed on another model.
+    #[tokio::test]
+    async fn test_successful_switch_reporting_another_model_is_refused() {
+        let reply = r#""result":{"configOptions":[{"configId":"model","category":"model","currentValue":"model-a","options":[{"value":"model-a"},{"value":"model-b"}]}]}"#;
+        let (result, obs) = switch_to(OPTS_MODEL_A_AND_B, "model-b", reply).await;
+        assert_refused(
+            result,
+            &obs,
+            "failure",
+            "the adapter reports `model-a` instead",
+        );
     }
 
     /// Scripted ACP whose `session/new` (request #1) returns a full result body

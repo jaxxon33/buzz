@@ -192,6 +192,19 @@ pub struct ModelsArgs {
     /// Output structured JSON instead of human-readable text.
     #[arg(long)]
     pub json: bool,
+
+    /// Apply the configured model and effort to a throwaway session and exit 1
+    /// unless the agent confirms them. Makes no model call.
+    #[arg(long)]
+    pub check: bool,
+
+    /// Model to check.
+    #[arg(long, env = "BUZZ_ACP_MODEL")]
+    pub model: Option<String>,
+
+    /// Effort to check.
+    #[arg(long, env = "BUZZ_ACP_EFFORT_LEVEL")]
+    pub effort_level: Option<String>,
 }
 
 /// Shared agent-spawn flags for lightweight local ACP helper subcommands.
@@ -459,6 +472,11 @@ pub struct CliArgs {
     #[arg(long, env = "BUZZ_ACP_EFFORT_LEVEL")]
     pub effort_level: Option<String>,
 
+    /// Channel that gets one top-level alert when the configured model or
+    /// effort is not applied. The refused thread is always told as well.
+    #[arg(long, env = "BUZZ_ACP_ALERT_CHANNEL")]
+    pub alert_channel: Option<Uuid>,
+
     /// Title for the agent's ACP sessions, passed out-of-band in `session/new`
     /// `_meta`. Adapters that recognize it name the session after this value;
     /// others ignore it. Never enters the prompt.
@@ -596,6 +614,8 @@ pub struct Config {
     /// Non-fatal when absent or when the adapter does not advertise
     /// `thought_level`.
     pub effort_level: Option<String>,
+    /// See `BUZZ_ACP_ALERT_CHANNEL`.
+    pub alert_channel: Option<Uuid>,
     /// Sanitized session title, sent as `_meta.sessionTitle` on `session/new`.
     /// `None` when unset or when the configured value sanitized to empty.
     pub session_title: Option<String>,
@@ -1225,6 +1245,7 @@ impl Config {
             memory_enabled: args.memory && !args.no_memory,
             model,
             effort_level: args.effort_level,
+            alert_channel: args.alert_channel,
             session_title: args
                 .session_title
                 .as_deref()
@@ -1607,6 +1628,7 @@ mod tests {
             memory_enabled: true,
             model: None,
             effort_level: None,
+            alert_channel: None,
             session_title: None,
             permission_mode: PermissionMode::BypassPermissions,
             respond_to: RespondTo::Anyone,
