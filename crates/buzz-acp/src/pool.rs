@@ -2041,7 +2041,13 @@ async fn apply_model_switch(
         ModelSwitchMethod::SetModel { .. } => "set_model".to_string(),
     };
 
-    let result = tokio::time::timeout(MODEL_SWITCH_TIMEOUT, async {
+    // Cursor can require four sequential RPCs instead of one.
+    let deadline = if desired == crate::cursor::STANDARD {
+        MODEL_SWITCH_TIMEOUT * 4
+    } else {
+        MODEL_SWITCH_TIMEOUT
+    };
+    let result = tokio::time::timeout(deadline, async {
         if desired == crate::cursor::STANDARD {
             return crate::cursor::apply(acp, session_id).await;
         }
@@ -2095,9 +2101,9 @@ async fn apply_model_switch(
             // Outer timeout fired — the inner send_request may have left the
             // stream in an unknown state. Treat as transport error.
             tracing::error!(
-                "model set via {method_label} timed out ({MODEL_SWITCH_TIMEOUT:?}) — treating as fatal"
+                "model set via {method_label} timed out ({deadline:?}) — treating as fatal"
             );
-            Err(AcpError::Timeout(MODEL_SWITCH_TIMEOUT))
+            Err(AcpError::Timeout(deadline))
         }
     }
 }
