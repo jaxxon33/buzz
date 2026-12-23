@@ -155,7 +155,31 @@ fn agent_error_from_json(error: &serde_json::Value) -> AcpError {
         Some(m) => m.to_string(),
         None => error.to_string(),
     };
+    if code == -32603 {
+        if let Some(detail) = claude_plan_limit(&message) {
+            return AcpError::ProviderQuotaExhausted {
+                code: Some(code),
+                detail: Some(detail.to_owned()),
+            };
+        }
+    }
     AcpError::AgentError { code, message }
+}
+
+/// Claude Code reports a used-up plan as a generic Internal error whose text
+/// is `You've hit your 5-hour limit · resets 3:10am (UTC)` (also `session` and
+/// `weekly`). The adapter sends no structured cause, so match that sentence at
+/// the start of the error only. Throttling and overload use other wording and
+/// stay retryable.
+fn claude_plan_limit(message: &str) -> Option<&str> {
+    let text = message
+        .strip_prefix("Internal error: ")
+        .unwrap_or(message)
+        .trim();
+    let (window, rest) = text.strip_prefix("You've hit your ")?.split_once("limit")?;
+    let known = matches!(window.trim(), "" | "5-hour" | "session" | "weekly");
+    let ends = rest.is_empty() || rest.starts_with(" · resets ");
+    (known && ends && !text.contains('\n') && text.len() <= 200).then_some(text)
 }
 
 /// Match the terminal error-step `agent_message_chunk` that Antigravity ACP
@@ -5626,6 +5650,50 @@ sleep 1"#,
                 exhausted,
                 "{error}"
             );
+        }
+    }
+
+    #[test]
+    fn claude_plan_limit_is_quota_exhaustion_but_throttling_is_not() {
+        for (code, message, detail) in [
+            (
+                -32603,
+                "Internal error: You've hit your 5-hour limit · resets 3:10am (UTC)",
+                Some("You've hit your 5-hour limit · resets 3:10am (UTC)"),
+            ),
+            (
+                -32603,
+                "Internal error: You've hit your weekly limit · resets 10am (UTC)",
+                Some("You've hit your weekly limit · resets 10am (UTC)"),
+            ),
+            (
+                -32603,
+                "You've hit your session limit",
+                Some("You've hit your session limit"),
+            ),
+            // Another code, other wording, or prose that quotes the sentence.
+            (-32000, "You've hit your 5-hour limit", None),
+            (-32603, "Internal error: API Error: 529 Overloaded", None),
+            (-32603, "Internal error: rate limit exceeded", None),
+            (
+                -32603,
+                "Internal error: You've hit your file size limit",
+                None,
+            ),
+            (
+                -32603,
+                "Internal error: the log says You've hit your 5-hour limit",
+                None,
+            ),
+        ] {
+            let error = serde_json::json!({"code": code, "message": message});
+            match (super::agent_error_from_json(&error), detail) {
+                (AcpError::ProviderQuotaExhausted { code: c, detail: d }, Some(want)) => {
+                    assert_eq!((c, d.as_deref()), (Some(code), Some(want)));
+                }
+                (AcpError::AgentError { .. }, None) => {}
+                (other, _) => panic!("{message}: {other:?}"),
+            }
         }
     }
 
