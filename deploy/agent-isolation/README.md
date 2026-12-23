@@ -232,6 +232,15 @@ reports. If they differ, or the adapter rejects them, the turn is refused with a
 note in the thread and one alert in `BUZZ_ACP_ALERT_CHANNEL`. The agent must be a
 member of that channel.
 
+For Cursor on standard-speed Grok 4.7, set
+`BUZZ_ACP_MODEL=grok-4.7[context=256k,reasoning_effort=high,fast=false]` exactly
+and leave `BUZZ_ACP_EFFORT_LEVEL` unset. Only this value enables Cursor's
+parameterized picker. Buzz and the native preflight set the model first and
+verify all four values together before prompting. Other values, including
+the previous `fast=true` variant, keep the combined model ID protocol.
+Cursor can persist the selections, so use a temporary Cursor profile for
+a preview while the agent is running.
+
 Check a setting before restarting an agent. This opens a throwaway session and
 makes no model call:
 

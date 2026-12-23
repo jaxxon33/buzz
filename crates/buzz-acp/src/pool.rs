@@ -1698,6 +1698,11 @@ async fn create_session_and_apply_model(
         });
     }
 
+    let startup_effort = crate::cursor::separate_effort(
+        agent.desired_model.as_deref(),
+        agent.startup_effort.as_deref(),
+    )?;
+
     // Apply desired_model if set, matching against the fresh session/new
     // response. `post_switch_snapshot` drives everything downstream:
     //   `Some(value)` → a switch applied; `value` is the adapter's post-switch
@@ -1849,7 +1854,7 @@ async fn create_session_and_apply_model(
     let effort_snapshot = post_switch_snapshot.as_ref().unwrap_or(&resp.raw);
     let effort_outcome = apply_startup_effort(
         &mut agent.acp,
-        agent.startup_effort.as_deref(),
+        startup_effort,
         effort_snapshot,
         &resp.session_id,
     )
@@ -2037,6 +2042,9 @@ async fn apply_model_switch(
     };
 
     let result = tokio::time::timeout(MODEL_SWITCH_TIMEOUT, async {
+        if desired == crate::cursor::STANDARD {
+            return crate::cursor::apply(acp, session_id).await;
+        }
         match method {
             ModelSwitchMethod::ConfigOption {
                 config_id,
@@ -2104,6 +2112,9 @@ fn accept_model_readback(
     desired: &str,
     is_listed: bool,
 ) -> Result<(), String> {
+    if desired == crate::cursor::STANDARD {
+        return crate::cursor::verify(switch_result);
+    }
     match check_model_readback(switch_result, desired) {
         ModelReadback::Confirmed => Ok(()),
         ModelReadback::FamilyOnly(reported) => {
@@ -2140,6 +2151,7 @@ pub(crate) async fn check_settings(
         wanted: wanted.to_string(),
         reason,
     };
+    let effort = crate::cursor::separate_effort(model, effort)?;
     let mut snapshot = session_new;
     if let Some(model) = model {
         let listed = resolve_model_switch_method(&snapshot, model);

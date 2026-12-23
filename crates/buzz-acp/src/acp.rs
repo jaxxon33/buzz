@@ -792,9 +792,21 @@ impl AcpClient {
     /// arm can choose [`ACP_STEER_METHOD`] for adapters that implement it.
     /// Parsed here rather than at each call site so no caller can forget it.
     pub async fn initialize(&mut self) -> Result<serde_json::Value, AcpError> {
+        self.initialize_for_model(None).await
+    }
+
+    /// Negotiate Cursor's parameterized picker only for an opted-in worker.
+    pub(crate) async fn initialize_for_model(
+        &mut self,
+        model: Option<&str>,
+    ) -> Result<serde_json::Value, AcpError> {
         // Requesting version 2 is an intentional temporary pin — we are squatting
         // on ACP v2 ahead of the upstream ACP RFD. Revisit when that RFD merges.
-        let params = build_initialize_params();
+        let mut params = build_initialize_params();
+        if model == Some(crate::cursor::STANDARD) {
+            params["clientCapabilities"]["_meta"]["parameterizedModelPicker"] =
+                serde_json::json!(true);
+        }
         let result = self.send_request("initialize", params).await?;
         self.steering_supported = result
             .pointer("/_meta/steering/supported")

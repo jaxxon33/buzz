@@ -10,6 +10,23 @@ import subprocess
 import time
 
 
+# Mirror buzz-acp's one opt-in. This probe is embedded in the preflight
+# container and cannot import host modules.
+CURSOR_STANDARD = 'grok-4.7[context=256k,reasoning_effort=high,fast=false]'
+
+
+def set_cursor_standard(request, session_id):
+    settings = {'model': 'grok-4.7', 'context': '256k', 'reasoning_effort': 'high', 'fast': 'false'}
+    for key, value in settings.items():
+        result = request('session/set_config_option', {'sessionId': session_id,
+                         'configId': key, 'value': value})
+    for key, value in settings.items():
+        reported = [opt.get('currentValue') for opt in result.get('configOptions', [])
+                    if opt.get('configId', opt.get('id')) == key]
+        if reported != [value]:
+            raise RuntimeError(f'Cursor did not confirm {key}={value}')
+
+
 def probe(command, cwd, model, seconds, label='native-check-20261104', with_mcp=False):
     if not re.fullmatch(r'[a-z0-9-]+', label):
         raise ValueError('Unsupported probe label')
@@ -65,13 +82,18 @@ def probe(command, cwd, model, seconds, label='native-check-20261104', with_mcp=
         raise TimeoutError('Native ACP request deadline expired')
 
     try:
+        capabilities = {'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False}
+        if model == CURSOR_STANDARD:
+            capabilities['_meta'] = {'parameterizedModelPicker': True}
         initialized = request('initialize', {'protocolVersion': 1,
             'clientInfo': {'name': 'buzz-isolation-probe', 'version': '1'},
-            'clientCapabilities': {'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False}})
+            'clientCapabilities': capabilities})
         servers = [{'name': 'dev', 'command': '/opt/buzz/bin/buzz-dev-mcp', 'args': [], 'env': []}] if with_mcp else []
         session = request('session/new', {'cwd': cwd, 'mcpServers': servers})
         session_id = session['sessionId']
-        if model:
+        if model == CURSOR_STANDARD:
+            set_cursor_standard(request, session_id)
+        elif model:
             option = next((x for x in session.get('configOptions', [])
                            if x.get('category') == 'model' and
                            any(v.get('value') == model for v in x.get('options', []))), None)
