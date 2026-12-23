@@ -30,6 +30,17 @@ for line in sys.stdin:
     method = msg.get("method")
     result = {}
     if method == "initialize":
+        parameterized = msg["params"]["clientCapabilities"].get("_meta", {}).get("parameterizedModelPicker")
+        if parameterized:
+            options = [
+                {"id": key, "category": cat, "currentValue": old, "options": [{"value": value}]}
+                for key, cat, old, value in [
+                    ("model", "model", "old", "grok-4.7"),
+                    ("context", "model_config", "500k", "256k"),
+                    ("reasoning_effort", "thought_level", "low", "high"),
+                    ("fast", "model_config", "true", "false"),
+                ]
+            ]
         if mode in ("startup-hang", "descendant-startup"):
             time.sleep(120)
         result = {"protocolVersion": int(os.environ.get("TASK_AGENT_PROTOCOL", "2")),
@@ -38,12 +49,20 @@ for line in sys.stdin:
         if mode == "session-hang":
             time.sleep(120)
         result = {"sessionId": "fresh-" + str(os.getpid()), "configOptions": options, "modes": {"availableModes": [{"id": "bypassPermissions"}]}}
+        if parameterized:
+            # Cursor does not advertise the generic fixture's bypassPermissions mode.
+            result.pop("modes")
     elif method == "session/set_config_option":
         chosen = next(o for o in options if o["id"] == msg["params"]["configId"])
         if msg["params"]["value"] not in [o["value"] for o in chosen["options"]]:
             print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32602, "message": "Invalid value"}}), flush=True)
             continue
         chosen["currentValue"] = msg["params"]["value"]
+        if chosen["id"] == "fast" and mode.startswith("reset-"):
+            if mode == "reset-missing":
+                options = []
+            else:
+                next(o for o in options if o["id"] == mode[6:])["currentValue"] = "wrong"
         result = {"configOptions": options}
     elif method == "session/prompt":
         prompt_id = msg["id"]

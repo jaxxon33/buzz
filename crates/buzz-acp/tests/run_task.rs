@@ -672,7 +672,25 @@ fn launch_prefix_wraps_the_shipped_local_task_entrypoint() {
 /// `models --check` confirms settings without a relay, a key or a prompt.
 #[test]
 fn models_check_reports_whether_the_settings_apply() {
+    let standard = "grok-4.7[context=256k,reasoning_effort=high,fast=false]";
     for (model, effort, ok) in [
+        (standard, "high", true),
+        (standard, "low", false),
+        (
+            "grok-4.7[context=256k,reasoning_effort=high,fast=true]",
+            "high",
+            false,
+        ),
+        (
+            "claude-fable-5-2[context=300k,effort=high,fast=false]",
+            "high",
+            false,
+        ),
+        (
+            "claude-opus-5-6[context=300k,reasoning_effort=high]",
+            "high",
+            false,
+        ),
         ("chosen", "high", true),
         ("absent", "high", false),
         ("chosen", "absurd", false),
@@ -693,6 +711,65 @@ fn models_check_reports_whether_the_settings_apply() {
             .output()
             .unwrap();
         assert_eq!(output.status.success(), ok, "{model}/{effort}: {output:?}");
-        assert!(f.wire().iter().all(|v| v["method"] != "session/prompt"));
+        let wire = f.wire();
+        assert!(wire.iter().all(|v| v["method"] != "session/prompt"));
+        let init = wire.iter().find(|v| v["method"] == "initialize").unwrap();
+        assert_eq!(
+            init["params"]["clientCapabilities"]["_meta"]["parameterizedModelPicker"],
+            if model == standard {
+                json!(true)
+            } else {
+                Value::Null
+            }
+        );
+    }
+}
+
+#[test]
+fn cursor_standard_checks_full_snapshot_before_prompting() {
+    let model = "grok-4.7[context=256k,reasoning_effort=high,fast=false]";
+    for reset in [
+        "",
+        "model",
+        "context",
+        "reasoning_effort",
+        "fast",
+        "missing",
+    ] {
+        let f = Fixture::new();
+        let mode = if reset.is_empty() {
+            "normal".to_owned()
+        } else {
+            format!("reset-{reset}")
+        };
+        fs::write(f.dir.join("task.json"), f.task().to_string()).unwrap();
+        let output = f
+            .command()
+            .env("TASK_AGENT_MODE", &mode)
+            .args(["--model", model, "--task", "task.json"])
+            .output()
+            .unwrap();
+        let wire = f.wire();
+        let prompted = wire.iter().any(|v| v["method"] == "session/prompt");
+        assert_eq!(prompted, reset.is_empty(), "{mode}: {output:?}");
+        assert_eq!(
+            output.status.success(),
+            reset.is_empty(),
+            "{mode}: {output:?}"
+        );
+        let sent: Vec<_> = wire
+            .iter()
+            .filter(|v| v["method"] == "session/set_config_option")
+            .map(|v| (&v["params"]["configId"], &v["params"]["value"]))
+            .collect();
+        assert_eq!(
+            json!(sent),
+            json!([
+                ["model", "grok-4.7"],
+                ["context", "256k"],
+                ["reasoning_effort", "high"],
+                ["fast", "false"]
+            ])
+        );
     }
 }

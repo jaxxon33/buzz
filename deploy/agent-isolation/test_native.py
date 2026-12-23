@@ -290,6 +290,30 @@ print('native_shell_boundary=passed')
 
 
 class NativeProbeJourney(unittest.TestCase):
+    def test_cursor_probe_checks_the_last_reply_as_a_whole(self):
+        import acp_probe
+        values = {}
+
+        def request(method, params):
+            self.assertEqual(method, 'session/set_config_option')
+            self.assertEqual(params['sessionId'], 's')
+            values[params['configId']] = params['value']
+            return {'configOptions': [{'id': k, 'currentValue': v} for k, v in values.items()]}
+
+        acp_probe.set_cursor_standard(request, 's')
+        self.assertEqual(list(values.items()), [('model', 'grok-4.7'), ('context', '256k'),
+                                                 ('reasoning_effort', 'high'), ('fast', 'false')])
+        for option in values:
+            with self.subTest(option=option), self.assertRaisesRegex(RuntimeError, option):
+                def drift(method, params):
+                    result = request(method, params)
+                    if params['configId'] == 'fast':
+                        for item in result['configOptions']:
+                            if item['id'] == option:
+                                item['currentValue'] = 'wrong'
+                    return result
+                acp_probe.set_cursor_standard(drift, 's')
+
     def test_batched_adapter_updates_do_not_hide_the_completion_reply(self):
         import acp_probe
         import contextlib
