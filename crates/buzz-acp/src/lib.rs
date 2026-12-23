@@ -5442,13 +5442,20 @@ fn handle_prompt_result(
                     to apply the new configuration, then re-send your request."
                     .to_string();
                 spawn_failure_notice(rest_client, &batch, content);
-            } else if matches!(
-                &result.outcome,
-                PromptOutcome::Error(acp::AcpError::ProviderQuotaExhausted { .. })
-            ) {
+            } else if let PromptOutcome::Error(acp::AcpError::ProviderQuotaExhausted {
+                detail,
+                ..
+            }) = &result.outcome
+            {
                 // Immediate retries cannot replenish provider quota. Report
                 // the failed turn without replaying a potentially partial job.
-                let content = "⚠️ I couldn't finish the last request because the provider's usage quota is exhausted. Re-send once it replenishes.".to_string();
+                // The provider's own words carry the reset time; Dispatch also
+                // reads it from here.
+                let detail = detail
+                    .as_ref()
+                    .map(|detail| format!(" ({detail})"))
+                    .unwrap_or_default();
+                let content = format!("⚠️ I couldn't finish the last request because the provider's usage quota is exhausted{detail}. Re-send once it replenishes.");
                 spawn_failure_notice(rest_client, &batch, content);
             } else if matches!(
                 &result.outcome,
@@ -13380,6 +13387,8 @@ mod error_outcome_emission_tests {
         assert!(notice
             .content
             .contains("provider's usage quota is exhausted"));
+        // The reset time tells people and Dispatch when to try again.
+        assert!(notice.content.contains(detail));
     }
 
     #[tokio::test]
