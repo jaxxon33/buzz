@@ -728,7 +728,14 @@ fn models_check_reports_whether_the_settings_apply() {
 #[test]
 fn cursor_standard_checks_full_snapshot_before_prompting() {
     let model = "grok-4.7[context=256k,reasoning_effort=high,fast=false]";
-    for reset in ["", "model", "context", "reasoning_effort", "fast"] {
+    for reset in [
+        "",
+        "model",
+        "context",
+        "reasoning_effort",
+        "fast",
+        "missing",
+    ] {
         let f = Fixture::new();
         let mode = if reset.is_empty() {
             "normal".to_owned()

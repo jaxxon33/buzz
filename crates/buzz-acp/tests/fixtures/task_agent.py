@@ -30,7 +30,8 @@ for line in sys.stdin:
     method = msg.get("method")
     result = {}
     if method == "initialize":
-        if msg["params"]["clientCapabilities"].get("_meta", {}).get("parameterizedModelPicker"):
+        parameterized = msg["params"]["clientCapabilities"].get("_meta", {}).get("parameterizedModelPicker")
+        if parameterized:
             options = [
                 {"id": key, "category": cat, "currentValue": old, "options": [{"value": value}]}
                 for key, cat, old, value in [
@@ -48,6 +49,9 @@ for line in sys.stdin:
         if mode == "session-hang":
             time.sleep(120)
         result = {"sessionId": "fresh-" + str(os.getpid()), "configOptions": options, "modes": {"availableModes": [{"id": "bypassPermissions"}]}}
+        if parameterized:
+            # Cursor does not advertise the generic fixture's bypassPermissions mode.
+            result.pop("modes")
     elif method == "session/set_config_option":
         chosen = next(o for o in options if o["id"] == msg["params"]["configId"])
         if msg["params"]["value"] not in [o["value"] for o in chosen["options"]]:
@@ -55,7 +59,10 @@ for line in sys.stdin:
             continue
         chosen["currentValue"] = msg["params"]["value"]
         if chosen["id"] == "fast" and mode.startswith("reset-"):
-            next(o for o in options if o["id"] == mode[6:])["currentValue"] = "wrong"
+            if mode == "reset-missing":
+                options = []
+            else:
+                next(o for o in options if o["id"] == mode[6:])["currentValue"] = "wrong"
         result = {"configOptions": options}
     elif method == "session/prompt":
         prompt_id = msg["id"]
