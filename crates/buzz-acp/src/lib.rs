@@ -79,6 +79,11 @@ const IDLE_SERVICE_INTERVAL: Duration = Duration::from_secs(1);
 /// Timeout for lightweight helper subcommands (spawn + initialize + model/method probes).
 const MODELS_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Timeout for the `buzz-acp models` probe, which also opens a session. The
+/// Cursor adapter alone takes 15-23s for `session/new`, so the helper timeout
+/// above would report a valid setting as a failure.
+const MODELS_SESSION_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Timeout for `buzz-acp authenticate`. Browser-based vendor auth can require
 /// human interaction, so it must not share the short probe timeout.
 const AUTHENTICATE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -6417,7 +6422,7 @@ async fn run_authenticate(args: AuthenticateArgs) -> Result<()> {
 }
 
 /// Flow: spawn → initialize → session/new → print models → shutdown.
-/// No relay connection, no MCP servers, no subscriptions. ~2-5s total.
+/// No relay connection, no MCP servers, no subscriptions. ~2-25s total, depending on the adapter.
 async fn run_models(args: ModelsArgs) -> Result<()> {
     use acp::{extract_model_config_options, extract_model_state};
 
@@ -6437,7 +6442,7 @@ async fn run_models(args: ModelsArgs) -> Result<()> {
 
     // Initialize + session/new under a timeout. Client is owned above,
     // so shutdown() runs on all paths (success, error, timeout).
-    let protocol_result = tokio::time::timeout(MODELS_TIMEOUT, async {
+    let protocol_result = tokio::time::timeout(MODELS_SESSION_TIMEOUT, async {
         let init = client.initialize().await?;
         let session = client.session_new_full(&cwd, vec![], None, None).await?;
         Ok::<_, acp::AcpError>((init, session))
@@ -6453,7 +6458,7 @@ async fn run_models(args: ModelsArgs) -> Result<()> {
         }
         Err(_) => {
             client.shutdown().await;
-            eprintln!("error: agent timed out ({MODELS_TIMEOUT:?})");
+            eprintln!("error: agent timed out ({MODELS_SESSION_TIMEOUT:?})");
             std::process::exit(1);
         }
     };
