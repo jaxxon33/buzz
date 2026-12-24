@@ -410,6 +410,12 @@ pub struct CliArgs {
           value_parser = clap::value_parser!(u32))]
     pub max_turns_per_session: u32,
 
+    /// Close a session after this many seconds without activity, and resume it
+    /// when its thread is next prompted. 0 = never close. Only applies to
+    /// adapters that advertise both `session/close` and `session/resume`.
+    #[arg(long, env = "BUZZ_ACP_SESSION_IDLE_CLOSE", default_value_t = 0)]
+    pub session_idle_close: u64,
+
     /// Publish terminal ACP text when no accepted tool reply exists. Canary opt-in.
     #[arg(long, env = "BUZZ_ACP_AUTO_REPLY_TEXT", default_value_t = false)]
     pub auto_reply_text: bool,
@@ -598,6 +604,8 @@ pub struct Config {
     pub context_message_limit: u32,
     /// Maximum turns per session before proactive rotation. 0 = disabled.
     pub max_turns_per_session: u32,
+    /// Seconds without activity before a session is closed. 0 = never.
+    pub session_idle_close_secs: u64,
     pub auto_reply_text: bool,
     pub presence_enabled: bool,
     pub typing_enabled: bool,
@@ -1239,6 +1247,7 @@ impl Config {
             config_path: args.config,
             context_message_limit: args.context_message_limit,
             max_turns_per_session: args.max_turns_per_session,
+            session_idle_close_secs: args.session_idle_close,
             auto_reply_text: args.auto_reply_text,
             presence_enabled: !args.no_presence,
             typing_enabled: !args.no_typing,
@@ -1285,7 +1294,7 @@ impl Config {
             format!(" allowed_respond_to=[{}]", modes.join(","))
         };
         format!(
-            "relay={} pubkey={} agent_cmd={} {} mcp_cmd={} idle_timeout={}s max_turn={}s agents={} heartbeat={}s subscribe={:?} dedup={:?} session_policy={} meh={:?} ignore_self={} context_limit={} max_turns_per_session={} presence={} typing={} memory={} model={} permission_mode={} {}{}",
+            "relay={} pubkey={} agent_cmd={} {} mcp_cmd={} idle_timeout={}s max_turn={}s agents={} heartbeat={}s subscribe={:?} dedup={:?} session_policy={} meh={:?} ignore_self={} context_limit={} max_turns_per_session={} session_idle_close={}s presence={} typing={} memory={} model={} permission_mode={} {}{}",
             self.relay_url,
             self.keys.public_key().to_hex(),
             self.agent_command,
@@ -1302,6 +1311,7 @@ impl Config {
             self.ignore_self,
             self.context_message_limit,
             self.max_turns_per_session,
+            self.session_idle_close_secs,
             self.presence_enabled,
             self.typing_enabled,
             self.memory_enabled,
@@ -1622,6 +1632,7 @@ mod tests {
             config_path: PathBuf::from("./buzz-acp.toml"),
             context_message_limit: 12,
             max_turns_per_session: 0,
+            session_idle_close_secs: 0,
             auto_reply_text: false,
             presence_enabled: true,
             typing_enabled: true,
@@ -2768,6 +2779,16 @@ channels = "ALL"
     }
 
     // ── Session policy parsing + default ──────────────────────────────────────
+
+    #[test]
+    fn session_idle_close_is_off_unless_set() {
+        let base = ["buzz-acp", "--private-key", "x"];
+        let args = CliArgs::try_parse_from(base).expect("defaults parse");
+        assert_eq!(args.session_idle_close, 0);
+        let args = CliArgs::try_parse_from(base.iter().chain(&["--session-idle-close", "14400"]))
+            .expect("flag parses");
+        assert_eq!(args.session_idle_close, 14400);
+    }
 
     #[test]
     fn test_session_policy_default_is_channel() {

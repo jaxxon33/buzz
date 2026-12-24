@@ -3287,6 +3287,10 @@ async fn run_harness(
         if pool_ready && last_maintenance.elapsed() >= maintenance_interval {
             last_maintenance = std::time::Instant::now();
             queue.compact_expired_state();
+            if config.session_idle_close_secs > 0 {
+                pool.close_idle_session(Duration::from_secs(config.session_idle_close_secs))
+                    .await;
+            }
 
             // Slot refill: spawn background tasks for empty slots whose
             // circuit breaker allows it. spawn_and_init runs off the main
@@ -10300,6 +10304,7 @@ mod build_mcp_servers_tests {
             config_path: std::path::PathBuf::from("./buzz-acp.toml"),
             context_message_limit: 12,
             max_turns_per_session: 0,
+            session_idle_close_secs: 0,
             auto_reply_text: false,
             presence_enabled: true,
             typing_enabled: true,
@@ -11439,6 +11444,7 @@ mod error_outcome_emission_tests {
             config_path: std::path::PathBuf::from("./buzz-acp.toml"),
             context_message_limit: 12,
             max_turns_per_session: 0,
+            session_idle_close_secs: 0,
             auto_reply_text: false,
             presence_enabled: true,
             typing_enabled: true,
