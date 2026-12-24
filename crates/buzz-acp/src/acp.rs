@@ -224,6 +224,10 @@ fn build_initialize_params() -> serde_json::Value {
 /// Upper bound on messages drained per [`AcpClient::service_idle`] call.
 const IDLE_SERVICE_MAX_MESSAGES: usize = 256;
 
+/// Longest the main loop waits for `session/close`. Adapters free a quiet
+/// session in milliseconds; claude-agent-acp allows itself 5s for a stuck one.
+const SESSION_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// ACP client that owns an agent subprocess and communicates over its stdio.
 ///
 /// One `AcpClient` per agent process. Multiple sessions can be created on the
@@ -290,6 +294,13 @@ pub struct AcpClient {
     /// a JSON-RPC *success*, not `-32601` — which the main loop would read as
     /// a delivered steer and drop the user's message from the queue.
     steering_supported: bool,
+    /// Whether the adapter advertised both `session/close` and `session/resume`.
+    session_close_supported: bool,
+    /// Provider sessions the adapter holds open, and when each was last active.
+    /// Includes sessions the pool has since forgotten, so those can be closed.
+    open_sessions: std::collections::HashMap<String, tokio::time::Instant>,
+    /// Sessions closed for being idle; each must be resumed before its next prompt.
+    closed_sessions: std::collections::HashSet<String>,
     /// Per-turn channel for receiving goose-native non-cancelling steer
     /// requests from the main loop. Installed by
     /// [`install_steer_rx`](Self::install_steer_rx) at dispatch and
@@ -732,6 +743,9 @@ impl AcpClient {
             observer_context: ObserverContext::default(),
             active_run_id: None,
             steering_supported: false,
+            session_close_supported: false,
+            open_sessions: Default::default(),
+            closed_sessions: Default::default(),
             steer_rx: None,
             goose_usage: UsageTracker::default(),
             standard_usage: StandardUsageTracker::default(),
@@ -812,6 +826,12 @@ impl AcpClient {
             .pointer("/_meta/steering/supported")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        self.session_close_supported = ["close", "resume"].iter().all(|method| {
+            result
+                .pointer("/agentCapabilities/sessionCapabilities")
+                .and_then(|capabilities| capabilities.get(method))
+                .is_some_and(serde_json::Value::is_object)
+        });
         self.antigravity_adapter = result
             .pointer("/agentCapabilities/_meta/antigravity")
             .is_some_and(serde_json::Value::is_object)
@@ -860,6 +880,119 @@ impl AcpClient {
         system_prompt: Option<SystemPromptTransport<'_>>,
         session_title: Option<&str>,
     ) -> Result<SessionNewResponse, AcpError> {
+        let params = self.session_params(cwd, mcp_servers, system_prompt, session_title);
+        let result = self.send_request("session/new", params).await?;
+        let session_id = result["sessionId"]
+            .as_str()
+            .ok_or_else(|| AcpError::Protocol("session/new response missing sessionId".into()))?
+            .to_owned();
+        tracing::info!(target: "acp::session", "session created: {session_id}");
+        self.touch_session(&session_id);
+        Ok(SessionNewResponse {
+            session_id,
+            raw: result,
+        })
+    }
+
+    /// Reopen a session closed by [`session_close`](Self::session_close) with
+    /// `session/resume`. Takes the same settings as
+    /// [`session_new_full`](Self::session_new_full) because the adapter starts
+    /// a fresh process; the conversation itself comes from its own transcript.
+    pub async fn session_resume_full(
+        &mut self,
+        session_id: &str,
+        cwd: &str,
+        mcp_servers: Vec<McpServer>,
+        system_prompt: Option<SystemPromptTransport<'_>>,
+        session_title: Option<&str>,
+    ) -> Result<SessionNewResponse, AcpError> {
+        let mut params = self.session_params(cwd, mcp_servers, system_prompt, session_title);
+        params["sessionId"] = serde_json::Value::String(session_id.to_owned());
+        // Track it before sending: a resume that times out may still have
+        // started a process, which must stay visible to the idle sweep.
+        self.closed_sessions.remove(session_id);
+        self.touch_session(session_id);
+        let result = self.send_request("session/resume", params).await?;
+        tracing::info!(target: "acp::session", "session resumed: {session_id}");
+        Ok(SessionNewResponse {
+            session_id: session_id.to_owned(),
+            raw: result,
+        })
+    }
+
+    /// Close one provider session, freeing its processes. The adapter keeps the
+    /// transcript, so [`session_resume_full`](Self::session_resume_full) can
+    /// continue the conversation later.
+    ///
+    /// A JSON-RPC error means the adapter no longer has the session, which is
+    /// the wanted end state. On timeout the outcome is unknown: the session is
+    /// marked closed so its next prompt resumes it (a no-op if it is still
+    /// open), and stays tracked so a later sweep tries again.
+    pub async fn session_close(&mut self, session_id: &str) -> Result<(), AcpError> {
+        let request = self.send_request(
+            "session/close",
+            serde_json::json!({ "sessionId": session_id }),
+        );
+        let result = match tokio::time::timeout(SESSION_CLOSE_TIMEOUT, request).await {
+            Ok(result) => result.map(|_| ()),
+            Err(_) => Err(AcpError::Timeout(SESSION_CLOSE_TIMEOUT)),
+        };
+        match result {
+            Ok(()) | Err(AcpError::AgentError { .. }) => {
+                self.open_sessions.remove(session_id);
+                self.closed_sessions.insert(session_id.to_owned());
+                Ok(())
+            }
+            Err(error @ AcpError::Timeout(_)) => {
+                self.touch_session(session_id);
+                self.closed_sessions.insert(session_id.to_owned());
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The session that has been inactive longest, if that is at least `limit`
+    /// and the adapter can close and resume sessions.
+    pub fn longest_idle_session(
+        &self,
+        now: tokio::time::Instant,
+        limit: std::time::Duration,
+    ) -> Option<String> {
+        if !self.session_close_supported {
+            return None;
+        }
+        self.open_sessions
+            .iter()
+            .filter(|(_, last_active)| now.saturating_duration_since(**last_active) >= limit)
+            .min_by_key(|(_, last_active)| **last_active)
+            .map(|(session_id, _)| session_id.clone())
+    }
+
+    /// Whether this session was closed for being idle and not yet resumed.
+    pub fn session_is_closed(&self, session_id: &str) -> bool {
+        self.closed_sessions.contains(session_id)
+    }
+
+    /// Record activity on a session, restarting its idle clock.
+    fn touch_session(&mut self, session_id: &str) {
+        let now = tokio::time::Instant::now();
+        match self.open_sessions.get_mut(session_id) {
+            Some(last_active) => *last_active = now,
+            None => {
+                self.open_sessions.insert(session_id.to_owned(), now);
+            }
+        }
+    }
+
+    /// Build the settings shared by `session/new` and `session/resume`.
+    fn session_params(
+        &self,
+        cwd: &str,
+        mcp_servers: Vec<McpServer>,
+        system_prompt: Option<SystemPromptTransport<'_>>,
+        session_title: Option<&str>,
+    ) -> serde_json::Value {
         let mut params = serde_json::json!({
             "cwd": cwd,
             "mcpServers": mcp_servers,
@@ -886,16 +1019,7 @@ impl AcpClient {
             params["_meta"]["claudeCode"]["options"]["extraArgs"]["thinking-display"] =
                 serde_json::Value::String("summarized".to_owned());
         }
-        let result = self.send_request("session/new", params).await?;
-        let session_id = result["sessionId"]
-            .as_str()
-            .ok_or_else(|| AcpError::Protocol("session/new response missing sessionId".into()))?
-            .to_owned();
-        tracing::info!(target: "acp::session", "session created: {session_id}");
-        Ok(SessionNewResponse {
-            session_id,
-            raw: result,
-        })
+        params
     }
 
     /// Send `session/new` and return only the `sessionId` string.
@@ -995,6 +1119,7 @@ impl AcpClient {
         max_duration: std::time::Duration,
     ) -> Result<StopReason, AcpError> {
         self.reply_text = Default::default();
+        self.touch_session(session_id);
         let params = build_prompt_params(session_id, prompt_blocks);
         let hard_deadline = tokio::time::Instant::now() + max_duration;
         self.current_hard_deadline = Some(hard_deadline);
@@ -1976,6 +2101,13 @@ impl AcpClient {
     /// leave it `None` and are steered via `_session/steering` instead, which
     /// needs no run id.
     fn handle_session_update(&mut self, msg: &serde_json::Value) -> bool {
+        // Any output counts as activity, including a session that woke itself
+        // between turns. Late updates must not revive an untracked session.
+        if let Some(session_id) = msg.pointer("/params/sessionId").and_then(|v| v.as_str()) {
+            if self.open_sessions.contains_key(session_id) {
+                self.touch_session(session_id);
+            }
+        }
         let update = &msg["params"]["update"];
         let update_type = update
             .get("sessionUpdate")
@@ -3754,6 +3886,33 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(client.service_idle().await.expect("service_idle"), 0);
         assert!(started.elapsed() < std::time::Duration::from_millis(500));
+    }
+
+    /// A session that is producing output is not idle, however old it is, and
+    /// output from a session that is already closed does not reopen it.
+    #[tokio::test]
+    async fn session_output_restarts_the_idle_clock() {
+        let mut client = spawn_script("sleep 10").await;
+        client.session_close_supported = true;
+        let limit = std::time::Duration::from_secs(4 * 3600);
+        let start = tokio::time::Instant::now();
+        client.open_sessions.insert("quiet".into(), start);
+        client.open_sessions.insert("busy".into(), start);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        for session in ["busy", "gone"] {
+            client.handle_session_update(&serde_json::json!({
+                "jsonrpc": "2.0", "method": "session/update",
+                "params": {"sessionId": session, "update": {"sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "hi"}}}
+            }));
+        }
+        assert_eq!(client.longest_idle_session(start, limit), None);
+        assert_eq!(
+            client.longest_idle_session(start + limit, limit).as_deref(),
+            Some("quiet")
+        );
+        assert!(!client.open_sessions.contains_key("gone"));
+        assert!(client.open_sessions["busy"] > start);
     }
 
     /// An agent that died between turns is reported so the pool can refill it.

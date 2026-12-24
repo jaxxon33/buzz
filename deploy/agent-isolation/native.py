@@ -67,6 +67,10 @@ def runtime_args(image, name=None, entrypoint=None, network='bridge', volume_pre
              '--env', 'BUZZ_NEST=' + str(pilot.WORKSPACE_ROOT / pilot.AGENT),
              '--env', 'BUZZ_ACP_AGENT_ARGS=' + ('acp' if PROFILES[pilot.AGENT][2] in {'cursor', 'omp'} else '')]
     if pilot.AGENT == 'claude-opus':
+        # One Claude process tree (about 17 threads) stays open per active
+        # thread; 512 was reached in a day. Idle ones close after 4 hours.
+        args[args.index('--pids-limit') + 1] = '1024'
+        args += ['--env', 'BUZZ_ACP_SESSION_IDLE_CLOSE=14400']
         args += ['--mount', f'type=volume,source={prefix}-desktop,target=/home/paul/.config/desktop-mcp,readonly,volume-nocopy']
     if CODEX_SANDBOX:
         for option in native_sandbox.security_options():

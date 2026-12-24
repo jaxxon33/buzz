@@ -1148,6 +1148,51 @@ impl AgentPool {
         }
     }
 
+    /// Close the provider session that has been idle longest, if any idle
+    /// worker has one past `limit`. Handles one session per call because it
+    /// runs on the main loop; the next maintenance pass takes the next one.
+    ///
+    /// The pool keeps the scope's session ID, ownership and delivery state, so
+    /// the thread's next prompt returns to the same worker and resumes the same
+    /// conversation. Sessions the pool has already forgotten (rotated, or
+    /// replaced by a fork) are closed by the same rule.
+    pub async fn close_idle_session(&mut self, limit: Duration) {
+        let now = tokio::time::Instant::now();
+        for slot in self.agents.iter_mut() {
+            let Some(agent) = slot.as_mut() else {
+                continue;
+            };
+            let Some(session_id) = agent.acp.longest_idle_session(now, limit) else {
+                continue;
+            };
+            let closed = agent.acp.session_close(&session_id).await;
+            if agent.state.heartbeat_session.as_deref() == Some(session_id.as_str()) {
+                // Heartbeats carry no conversation worth resuming.
+                agent.state.invalidate(&PromptSource::Heartbeat);
+            }
+            match closed {
+                Ok(()) => tracing::info!(
+                    target: "pool::session",
+                    agent = agent.index,
+                    "closed idle session {session_id}"
+                ),
+                Err(e @ AcpError::Timeout(_)) => tracing::warn!(
+                    target: "pool::session",
+                    agent = agent.index,
+                    "closing idle session {session_id} timed out: {e}"
+                ),
+                Err(e) => {
+                    tracing::warn!(
+                        agent = agent.index,
+                        "idle agent failed while closing a session: {e} — dropping for refill"
+                    );
+                    *slot = None;
+                }
+            }
+            return;
+        }
+    }
+
     /// Confirm that pending work for `scope` successfully claimed a worker.
     ///
     /// In particular, an expired busy-owner hold must not be consumed until
@@ -1615,6 +1660,76 @@ async fn create_session_and_apply_model(
     agent_core: Option<&str>,
     channel: NewSessionChannelContext<'_>,
 ) -> Result<String, AcpError> {
+    open_session_and_apply_model(agent, ctx, agent_core, channel, None).await
+}
+
+/// Resume the scope's session if it was closed for being idle.
+///
+/// The adapter starts a fresh process, so the session gets the same standing
+/// context, model and effort a new one would. If that fails, the scope is
+/// invalidated and the caller creates a new session as for any new thread;
+/// a resumed session is never used without its settings applied. Only a dead
+/// agent is an error.
+async fn resume_closed_session(
+    agent: &mut OwnedAgent,
+    ctx: &PromptContext,
+    scope: &SessionScope,
+    channel_info: Option<&PromptChannelInfo>,
+) -> Result<(), AcpError> {
+    let Some(session_id) = agent.state.sessions.get(scope).cloned() else {
+        return Ok(());
+    };
+    if !agent.acp.session_is_closed(&session_id) {
+        return Ok(());
+    }
+    let (_, title_channel, channel_type) = resolve_new_session_channel_context(channel_info).await;
+    let huddle_instructions = match ctx.agent_owner_pubkey.as_ref() {
+        Some(owner) => fetch_huddle_instructions(scope.channel_id(), owner, &ctx.rest_client).await,
+        None => None,
+    };
+    let core = agent.state.core_sections.get(scope).cloned();
+    let canvas = agent.state.canvas_sections.get(scope).cloned();
+    let resumed = open_session_and_apply_model(
+        agent,
+        ctx,
+        core.as_deref(),
+        NewSessionChannelContext {
+            huddle_instructions: huddle_instructions.as_deref(),
+            canvas: canvas.as_deref(),
+            name: title_channel.as_deref(),
+            scope: Some(scope),
+            channel_type: channel_type.as_deref(),
+        },
+        Some(&session_id),
+    )
+    .await;
+    match resumed {
+        Ok(_) => tracing::info!(
+            target: "pool::session",
+            "resumed idle session {session_id} (scope {})",
+            scope.telemetry_label()
+        ),
+        Err(AcpError::AgentExited) => return Err(AcpError::AgentExited),
+        Err(e) => {
+            tracing::warn!(
+                target: "pool::session",
+                "could not resume idle session {session_id} (scope {}): {e} — starting a new one",
+                scope.telemetry_label()
+            );
+            agent.state.invalidate_scope(scope);
+        }
+    }
+    Ok(())
+}
+
+/// Shared by new and resumed sessions; `resume` names the session to reopen.
+async fn open_session_and_apply_model(
+    agent: &mut OwnedAgent,
+    ctx: &PromptContext,
+    agent_core: Option<&str>,
+    channel: NewSessionChannelContext<'_>,
+    resume: Option<&str>,
+) -> Result<String, AcpError> {
     // Build base_prompt + system_prompt + agent core + canvas metadata into a
     // single prompt. Standard protocol-v2 agents receive it in `session/new`;
     // Goose receives it through the custom request below. Legacy agents receive
@@ -1654,20 +1769,27 @@ async fn create_session_and_apply_model(
         ctx.session_title.as_deref(),
     );
 
-    let resp = agent
-        .acp
-        .session_new_full(
-            &ctx.cwd,
-            mcp_servers,
-            session_new_system_prompt(
-                is_goose,
-                agent.protocol_version,
-                &agent.agent_name,
-                combined_system_prompt.as_deref(),
-            ),
-            session_title.as_deref(),
-        )
-        .await?;
+    let system_prompt = session_new_system_prompt(
+        is_goose,
+        agent.protocol_version,
+        &agent.agent_name,
+        combined_system_prompt.as_deref(),
+    );
+    let title = session_title.as_deref();
+    let resp = match resume {
+        Some(session_id) => {
+            agent
+                .acp
+                .session_resume_full(session_id, &ctx.cwd, mcp_servers, system_prompt, title)
+                .await?
+        }
+        None => {
+            agent
+                .acp
+                .session_new_full(&ctx.cwd, mcp_servers, system_prompt, title)
+                .await?
+        }
+    };
 
     if is_goose && agent.goose_system_prompt_supported != Some(false) {
         if let Some(prompt) = combined_system_prompt.as_deref() {
@@ -2689,6 +2811,27 @@ pub async fn run_prompt_task(
         },
         PromptSource::Heartbeat => None,
     };
+    // Reopen this thread's session if it was closed for being idle. Must run
+    // before anything below asks whether the scope has a session: a failed
+    // resume drops it, and the turn then sets up a new one as usual.
+    if let PromptSource::Channel(scope) = &source {
+        if resume_closed_session(&mut agent, &ctx, scope, resolved_channel_info.as_ref())
+            .await
+            .is_err()
+        {
+            agent.state.invalidate_all();
+            send_prompt_result(
+                &result_tx,
+                &turn_id,
+                agent,
+                source,
+                PromptOutcome::AgentExited,
+                requeue_batch_if_queue(&ctx, batch),
+            );
+            return;
+        }
+    }
+
     // Whether this turn's prompt renders the channel as a DM. `format_prompt`
     // derives the same value from `resolved_channel_info`, which is fixed
     // from here on, so the main loop's native-steer guard can rely on it now
@@ -7840,6 +7983,251 @@ done"#
         assert!(wire.contains("follow-up mention"));
         assert!(wire.contains("truncated=\"true\""));
         assert!(wire.contains("buzz messages thread"));
+    }
+
+    /// Scripted agent for the idle-close tests. Appends every request to
+    /// `capture`, numbers new sessions `sess-1`, `sess-2`, …, and answers
+    /// `session/resume` with `resume_reply` (a `result`/`error` body).
+    async fn spawn_closable_acp(capture: &std::path::Path, resume_reply: &str) -> AcpClient {
+        let script = format!(
+            r#"new=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  [[ $line =~ \"id\":([0-9]+) ]] && id=${{BASH_REMATCH[1]}}
+  case "$line" in
+    *'"method":"initialize"'*) body='"result":{{"protocolVersion":1,"agentCapabilities":{{"sessionCapabilities":{{"close":{{}},"resume":{{}}}}}}}}' ;;
+    *'"method":"session/new"'*) new=$((new + 1)); body='"result":{{"sessionId":"sess-'$new'"}}' ;;
+    *'"method":"session/resume"'*) body='{resume_reply}' ;;
+    *'"method":"session/prompt"'*) body='"result":{{"stopReason":"end_turn"}}' ;;
+    *) body='"result":{{}}' ;;
+  esac
+  printf '%s\n' '{{"jsonrpc":"2.0","id":'"$id"','"$body"'}}'
+done"#,
+            capture.display()
+        );
+        let mut acp = AcpClient::spawn("bash", &["-c".into(), script], &[], false)
+            .await
+            .expect("spawn closable ACP script");
+        acp.initialize().await.expect("initialize");
+        acp
+    }
+
+    fn closable_agent(acp: AcpClient) -> OwnedAgent {
+        OwnedAgent {
+            index: 0,
+            acp,
+            state: SessionState::default(),
+            model_capabilities: None,
+            desired_model: None,
+            model_overridden: false,
+            desired_model_request_id: None,
+            desired_model_pending_ack: false,
+            startup_effort: None,
+            agent_name: "closable-test-agent".into(),
+            goose_system_prompt_supported: None,
+            protocol_version: 2,
+        }
+    }
+
+    /// The requests an agent received, as `(method, sessionId)`.
+    fn captured_requests(capture: &std::path::Path) -> Vec<(String, String)> {
+        std::fs::read_to_string(capture)
+            .expect("read capture")
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("request JSON"))
+            .map(|request| {
+                let text = |value: &serde_json::Value| value.as_str().unwrap_or("").to_owned();
+                (
+                    text(&request["method"]),
+                    text(&request["params"]["sessionId"]),
+                )
+            })
+            .collect()
+    }
+
+    /// A thread whose session was closed for being idle continues in that same
+    /// session, on the same worker, when the next message arrives. If the
+    /// adapter cannot resume it, the message is still answered, in a new one.
+    #[tokio::test]
+    async fn idle_session_closes_and_the_next_thread_message_resumes_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Stand-in relay: every lookup finds nothing.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stand-in relay");
+        let base_url = format!("http://{}", listener.local_addr().expect("address"));
+        let relay = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = socket.read(&mut [0u8; 8192]).await;
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]")
+                        .await;
+                });
+            }
+        });
+
+        for (resume_reply, resumes) in [
+            (r#""result":{}"#, true),
+            (r#""error":{"code":-32002,"message":"not found"}"#, false),
+        ] {
+            let directory = tempfile::tempdir().expect("tempdir");
+            let capture = directory.path().join("requests");
+            let channel_id = Uuid::new_v4();
+            let scope = thread_scope(channel_id, &"a".repeat(64));
+            let mut agent = closable_agent(spawn_closable_acp(&capture, resume_reply).await);
+            let mut pool = AgentPool::from_slots(vec![None]);
+            let generation = pool.record_scope_owner(scope.clone(), 0);
+            agent
+                .state
+                .set_scope_owner_generation(scope.clone(), generation);
+
+            let mut ctx = make_prompt_context_no_owner();
+            ctx.rest_client.base_url = base_url.clone();
+            ctx.system_prompt = Some("standing instructions".into());
+            ctx.channel_info = ChannelInfoResolver::new(
+                HashMap::from([(
+                    channel_id,
+                    crate::relay::ChannelInfo {
+                        name: "test-thread".into(),
+                        channel_type: "stream".into(),
+                        description: None,
+                    },
+                )]),
+                ctx.rest_client.clone(),
+            );
+            let ctx = Arc::new(ctx);
+            let (result_tx, mut result_rx) = mpsc::unbounded_channel();
+            for turn in ["first", "second"] {
+                run_prompt_task(
+                    agent,
+                    Some(batch_with_scope(
+                        scope.clone(),
+                        signed_event_with_tags(vec![]),
+                    )),
+                    None,
+                    Arc::clone(&ctx),
+                    result_tx.clone(),
+                    None,
+                    turn.into(),
+                    Default::default(),
+                )
+                .await;
+                let result = result_rx.recv().await.expect("prompt result");
+                assert!(
+                    matches!(result.outcome, PromptOutcome::Ok(StopReason::EndTurn)),
+                    "{turn} turn"
+                );
+                pool.return_agent(result.agent);
+
+                if turn == "first" {
+                    pool.close_idle_session(Duration::from_secs(3600)).await;
+                    assert_eq!(captured_requests(&capture).len(), 3, "still active");
+                    pool.close_idle_session(Duration::ZERO).await;
+                    assert!(pool.has_session_for(&scope), "thread keeps its worker");
+                    pool.close_idle_session(Duration::ZERO).await;
+                }
+                agent = pool.try_claim(Some(&scope)).expect("claim worker");
+            }
+
+            let mut expected = vec![
+                ("initialize", ""),
+                ("session/new", ""),
+                ("session/prompt", "sess-1"),
+                ("session/close", "sess-1"),
+                ("session/resume", "sess-1"),
+            ];
+            if resumes {
+                expected.push(("session/prompt", "sess-1"));
+            } else {
+                expected.extend([("session/new", ""), ("session/prompt", "sess-2")]);
+            }
+            let requests = captured_requests(&capture);
+            let requests: Vec<(&str, &str)> = requests
+                .iter()
+                .map(|(method, session)| (method.as_str(), session.as_str()))
+                .collect();
+            assert_eq!(requests, expected);
+
+            // The fresh process must get the settings the first one had.
+            let sent: Vec<serde_json::Value> = std::fs::read_to_string(&capture)
+                .expect("read capture")
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("request JSON"))
+                .collect();
+            let mut resume = sent[4]["params"].clone();
+            resume.as_object_mut().unwrap().remove("sessionId");
+            assert_eq!(resume, sent[1]["params"]);
+            assert!(resume["systemPrompt"]
+                .as_str()
+                .is_some_and(|prompt| prompt.contains("standing instructions")));
+            agent.acp.shutdown().await;
+        }
+        relay.abort();
+    }
+
+    /// Sessions the pool forgot (rotated or replaced) are still closed, a closed
+    /// heartbeat session is not prompted again, and an adapter that does not
+    /// advertise close and resume is left alone.
+    #[tokio::test]
+    async fn idle_close_covers_forgotten_and_heartbeat_sessions_only_when_supported() {
+        for supported in [true, false] {
+            let directory = tempfile::tempdir().expect("tempdir");
+            let capture = directory.path().join("requests");
+            let mut acp = spawn_closable_acp(&capture, r#""result":{}"#).await;
+            if !supported {
+                acp = AcpClient::spawn(
+                    "bash",
+                    &[
+                        "-c".into(),
+                        r#"while IFS= read -r line; do
+  [[ $line =~ \"id\":([0-9]+) ]] && printf '%s\n' '{"jsonrpc":"2.0","id":'"${BASH_REMATCH[1]}"',"result":{"sessionId":"sess-1","agentCapabilities":{"sessionCapabilities":{"close":{}}}}}'
+done"#
+                            .into(),
+                    ],
+                    &[],
+                    false,
+                )
+                .await
+                .expect("spawn plain ACP script");
+                acp.initialize().await.expect("initialize");
+            }
+            let mut agent = closable_agent(acp);
+            let heartbeat = agent
+                .acp
+                .session_new("/", vec![], None, None)
+                .await
+                .unwrap();
+            agent.state.heartbeat_session = Some(heartbeat);
+            if supported {
+                // Never recorded in `state`, as after a rotation.
+                agent
+                    .acp
+                    .session_new("/", vec![], None, None)
+                    .await
+                    .unwrap();
+            }
+            let mut pool = AgentPool::from_slots(vec![Some(agent)]);
+            for _ in 0..3 {
+                pool.close_idle_session(Duration::ZERO).await;
+            }
+            let mut agent = pool.try_claim(None).expect("worker survives");
+            assert_eq!(agent.state.heartbeat_session.is_none(), supported);
+            let mut closed: Vec<String> = captured_requests(&capture)
+                .into_iter()
+                .filter(|(method, _)| method == "session/close")
+                .map(|(_, session)| session)
+                .collect();
+            closed.sort();
+            let expected: &[&str] = if supported {
+                &["sess-1", "sess-2"]
+            } else {
+                &[]
+            };
+            assert_eq!(closed, expected);
+            agent.acp.shutdown().await;
+        }
     }
 
     #[tokio::test]

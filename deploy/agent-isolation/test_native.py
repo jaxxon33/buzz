@@ -143,6 +143,9 @@ class NativeConfiguration(unittest.TestCase):
             self.assertIn(f'type=volume,source=buzz-isolated-{agent}-ssh,target=/home/paul/.ssh,readonly,volume-nocopy', args)
             self.assertIn(f'type=volume,source=buzz-isolated-{agent}-workspace,target=/home/paul/buzz/nests/{agent},volume-nocopy', args)
             self.assertFalse(any('type=bind' in arg for arg in args))
+            roomy = agent == 'claude-opus'
+            self.assertEqual(args[args.index('--pids-limit') + 1], '1024' if roomy else '512')
+            self.assertEqual('BUZZ_ACP_SESSION_IDLE_CLOSE=14400' in args, roomy)
             seen.append((pilot.NAME, uid))
         self.assertEqual(len(set(seen)), len(native.PROFILES))
         self.assertEqual(len({x[1] for x in seen}), len(native.PROFILES))
