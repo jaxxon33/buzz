@@ -339,6 +339,21 @@ def verify_stopped_snapshot(image, source_env, snapshot):
         raise ValueError('Prepared stopped-agent workspace changed after review')
 
 
+def warn_if_linger_disabled():
+    """A user service may stop on logout. Never change host policy here."""
+    try:
+        state = subprocess.run(
+            ["loginctl", "show-user", str(os.getuid()), "-p", "Linger", "--value"],
+            capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        state = None
+    if state is None or state.returncode != 0:
+        print("pilot: could not verify user lingering", file=sys.stderr)
+    elif state.stdout.strip() != "yes":
+        print("pilot: lingering is off, the user service may stop on logout", file=sys.stderr)
+
+
 def activate(image, source_env, from_stopped=False, snapshot=None):
     image_id(image)
     script = Path(__file__).resolve()
@@ -371,12 +386,15 @@ def activate(image, source_env, from_stopped=False, snapshot=None):
     if actual_user != f'{UID}:{UID}':
         raise ValueError('Image identity does not match the selected agent profile')
     docker(["volume", "create", "--label", LABEL, VOLUME], capture_output=True)
+    warn_if_linger_disabled()
     # EnvironmentFile overrides defaults, including settings added by Hive later.
     defaults = ' '.join(key + '=' for key in sorted(FORWARDED))
     unit.write_text(f'''[Unit]
 Description=Isolated {DISPLAY_NAME} pilot (harness and every child tool)
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -389,7 +407,7 @@ Restart=on-failure
 RestartSec=15
 TimeoutStopSec=45
 UMask=0077
-StandardOutput=null
+StandardOutput=journal
 StandardError=journal
 
 [Install]

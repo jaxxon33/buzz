@@ -19,6 +19,17 @@ pilot.configure(os.environ.get("PILOT_AGENT", "gemma"))
 
 
 class Configuration(unittest.TestCase):
+    def test_linger_check_is_advisory(self):
+        for result, warn in [(FileNotFoundError(), True),
+                             (subprocess.CompletedProcess([], 0, stdout="no"), True),
+                             (subprocess.CompletedProcess([], 0, stdout="yes"), False)]:
+            with self.subTest(result=result), mock.patch.object(
+                pilot.subprocess, "run", side_effect=[result]
+            ) as run, mock.patch("builtins.print") as output:
+                pilot.warn_if_linger_disabled()
+                self.assertEqual(output.called, warn)
+                self.assertEqual(run.call_args.args[0][:2], ["loginctl", "show-user"])
+
     def test_start_preserves_provider_url_when_container_dns_cannot_resolve_it(self):
         self.addCleanup(pilot.configure, pilot.AGENT)
         pilot.configure("north")
@@ -143,6 +154,10 @@ class MigrationJourney(unittest.TestCase):
                     calls.append(args)
                     if args == ("daemon-reload",):
                         unit = home / ".config/systemd/user" / (pilot.NAME + ".service")
+                        if unit.exists():
+                            self.assertIn("StartLimitIntervalSec=300", unit.read_text())
+                            self.assertIn("StartLimitBurst=5", unit.read_text())
+                            self.assertIn("StandardOutput=journal", unit.read_text())
                         if unit.exists() and shutil.which("systemd-analyze"):
                             self.assertNotIn('UnsetEnvironment=', unit.read_text())
                             self.assertIn('BUZZ_AUTH_TAG=', unit.read_text())
