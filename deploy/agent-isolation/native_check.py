@@ -21,7 +21,7 @@ def check(agent, image, label, ssh_host=None, codex_sandbox=False, volume_prefix
 sys.path.insert(0,"/opt/buzz")
 from relay_tunnel import Tunnel
 target=json.loads(os.environ.pop("BUZZ_PILOT_RELAY_TARGET"))
-relay_probe=Tunnel(("127.0.0.1",443),(target[0],int(target[1])))
+relay_probe=Tunnel(("127.0.0.1",443),target if isinstance(target,str) else (target[0],int(target[1])))
 relay_probe.start()
 '''
     code += Path(__file__).with_name('acp_probe.py').read_text()

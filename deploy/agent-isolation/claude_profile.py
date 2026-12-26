@@ -94,18 +94,13 @@ def start(pilot, image):
         raise ValueError('Missing relay hostname')
     address = socket.getaddrinfo(relay, 443, family=socket.AF_INET,
                                  type=socket.SOCK_STREAM)[0][4][0]
-    bridge = pilot.docker(['network', 'inspect', 'bridge', '--format',
-                          '{{(index .IPAM.Config 0).Gateway}}'], capture_output=True, text=True).stdout.strip()
     args += ['--add-host', relay + ':127.0.0.1']
     for key in sorted(key for key in forwarded(pilot) if os.environ.get(key)):
         args += ['--env', key]
     with ExitStack() as cleanup:
         args += cleanup.enter_context(hive_secrets.delivery(pilot.AGENT, pilot.NAME))
         args += shared_prompt.launch_args()
-        tunnel = cleanup.enter_context(pilot.Tunnel((bridge, 0), (address, 443)))
-        port = tunnel.start()
-        cleanup.callback(tunnel.shutdown)
-        args += ['--env', 'BUZZ_PILOT_RELAY_TARGET=' + json.dumps([bridge, port])]
+        args += pilot.tunnel_mount(cleanup, (address, 443))
         return subprocess.call(['docker', *args, image])
 
 

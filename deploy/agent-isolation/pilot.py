@@ -10,13 +10,15 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import shutil
 import subprocess
+import tempfile
 import sys
 import time
 import uuid
 from urllib.parse import urlsplit
 
-from relay_tunnel import Tunnel
+from relay_tunnel import Tunnel, UnixTunnel
 import workspace
 import hive_secrets
 import shared_prompt
@@ -217,7 +219,7 @@ def start(image):
                              capture_output=True, text=True).stdout.strip()
         if app_profile != '1':
             raise ValueError("Max requires its existing Node application in the image")
-        args += ['--publish', '8080:8080']
+        args += ['--publish', '127.0.0.1:8080:8080']
     # Docker's default resolver cannot resolve the host's private/Tailscale DNS.
     # Resolve only the configured relay on the trusted host, retaining its TLS name.
     host = urlsplit(os.environ["BUZZ_RELAY_URL"]).hostname
@@ -242,27 +244,43 @@ def start(image):
     # Pass variable names, never secret values in the process argument list.
     for key in sorted(key for key in FORWARDED if os.environ.get(key)):
         args += ["--env", key]
-    bridge = docker(["network", "inspect", "bridge", "--format",
-                     "{{(index .IPAM.Config 0).Gateway}}"], capture_output=True, text=True).stdout.strip()
-    # The host's Tailscale listener rejects connections arriving on docker0.
-    # This fixed-destination TCP hop is bound only to docker0, never a public IP.
-    # A second hop inside the worker retains the original relay URL and TLS name.
+    model_target = None
+    if AGENT == "fizz":
+        provider = urlsplit(os.environ["OPENAI_COMPAT_BASE_URL"])
+        if (provider.scheme, provider.hostname, provider.port) != ("http", "127.0.0.1", 8100):
+            raise ValueError("Fizz pilot requires its existing local model service")
+        model_target = ("127.0.0.1", 8100)
+    # Per-container Unix domain sockets avoid exposing host-side tunnels on
+    # Docker's shared docker0 bridge while retaining the original TLS relay name.
     with ExitStack() as cleanup:
         args += cleanup.enter_context(hive_secrets.delivery(AGENT, NAME))
         args += shared_prompt.launch_args()
-        tunnel = cleanup.enter_context(Tunnel((bridge, 0), (address, 443)))
-        port = tunnel.start()
-        cleanup.callback(tunnel.shutdown)
-        args += ["--env", "BUZZ_PILOT_RELAY_TARGET=" + json.dumps([bridge, port])]
-        if AGENT == "fizz":
-            provider = urlsplit(os.environ["OPENAI_COMPAT_BASE_URL"])
-            if (provider.scheme, provider.hostname, provider.port) != ("http", "127.0.0.1", 8100):
-                raise ValueError("Fizz pilot requires its existing local model service")
-            model_tunnel = cleanup.enter_context(Tunnel((bridge, 0), ("127.0.0.1", 8100)))
-            model_port = model_tunnel.start()
-            cleanup.callback(model_tunnel.shutdown)
-            args += ["--env", "BUZZ_PILOT_MODEL_TARGET=" + json.dumps([bridge, model_port])]
+        args += tunnel_mount(cleanup, (address, 443), model_target=model_target)
         return subprocess.call(["docker", *args, image])
+
+
+
+CONTAINER_TUNNEL_DIR = "/run/buzz-tunnel"
+
+
+def tunnel_mount(cleanup, relay_target, model_target=None):
+    """Bind per-container host Unix domain sockets so tunnels never listen on docker0."""
+    sock_dir = tempfile.mkdtemp(prefix=f"buzz-tunnel-{NAME}-")
+    os.chmod(sock_dir, 0o711)
+    cleanup.callback(shutil.rmtree, sock_dir, True)
+    relay_tunnel = cleanup.enter_context(UnixTunnel(Path(sock_dir) / "relay.sock", relay_target))
+    relay_tunnel.start()
+    cleanup.callback(relay_tunnel.shutdown)
+    args = [
+        "--mount", f"type=bind,source={sock_dir},target={CONTAINER_TUNNEL_DIR}",
+        "--env", "BUZZ_PILOT_RELAY_TARGET=" + json.dumps(f"{CONTAINER_TUNNEL_DIR}/relay.sock"),
+    ]
+    if model_target is not None:
+        model_tunnel = cleanup.enter_context(UnixTunnel(Path(sock_dir) / "model.sock", model_target))
+        model_tunnel.start()
+        cleanup.callback(model_tunnel.shutdown)
+        args += ["--env", "BUZZ_PILOT_MODEL_TARGET=" + json.dumps(f"{CONTAINER_TUNNEL_DIR}/model.sock")]
+    return args
 
 
 def systemctl(*args, timeout=120):

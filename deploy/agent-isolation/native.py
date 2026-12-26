@@ -139,16 +139,10 @@ def start(image, volume_prefix=None):
             args += ['--add-host', name + ':' + resolved]
     for key in sorted(FORWARDED.intersection(os.environ)):
         args += ['--env', key]
-    bridge = pilot.docker(['network', 'inspect', 'bridge', '--format',
-                           '{{(index .IPAM.Config 0).Gateway}}'],
-                          capture_output=True, text=True).stdout.strip()
     with ExitStack() as cleanup:
         args += cleanup.enter_context(hive_secrets.delivery(pilot.AGENT, pilot.NAME))
         args += shared_prompt.launch_args()
-        tunnel = cleanup.enter_context(pilot.Tunnel((bridge, 0), (address, 443)))
-        port = tunnel.start()
-        cleanup.callback(tunnel.shutdown)
-        args += ['--env', 'BUZZ_PILOT_RELAY_TARGET=' + json.dumps([bridge, port])]
+        args += pilot.tunnel_mount(cleanup, (address, 443))
         return subprocess.call(['docker', *args, image])
 
 

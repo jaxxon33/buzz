@@ -430,5 +430,60 @@ assert 'identityagent none' in ssh_config
                                capture_output=True, timeout=20)
 
 
+
+class UnixTunnelAndLoopbackPolicy(unittest.TestCase):
+    def test_unix_tunnel_forwards_via_local_tcp_hop_and_cleans_socket(self):
+        with socket.create_server(("127.0.0.1", 0)) as upstream:
+            def echo():
+                conn, _ = upstream.accept()
+                with conn:
+                    conn.sendall(conn.recv(64))
+
+            worker = threading.Thread(target=echo, daemon=True)
+            worker.start()
+            with tempfile.TemporaryDirectory() as tmp:
+                sock_path = os.path.join(tmp, "relay.sock")
+                with pilot.UnixTunnel(sock_path, upstream.getsockname()) as host_hop:
+                    host_hop.start()
+                    try:
+                        with pilot.Tunnel(("127.0.0.1", 0), sock_path) as local_hop:
+                            port = local_hop.start()
+                            try:
+                                with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+                                    client.sendall(b"ping-unix")
+                                    self.assertEqual(client.recv(64), b"ping-unix")
+                            finally:
+                                local_hop.shutdown()
+                    finally:
+                        host_hop.shutdown()
+                self.assertFalse(os.path.exists(sock_path))
+            worker.join(timeout=5)
+
+    def test_max_publishes_loopback_only_and_uses_private_unix_tunnel(self):
+        pilot.configure("max")
+        env = {
+            "BUZZ_PRIVATE_KEY": "a" * 64,
+            "BUZZ_RELAY_URL": "wss://relay.invalid",
+            "BUZZ_AGENT_PROVIDER": "openai",
+            "OPENAI_COMPAT_API_KEY": "k",
+            "OPENAI_COMPAT_MODEL": "m",
+            "OPENAI_COMPAT_BASE_URL": "https://provider.invalid/v1",
+        }
+
+        def fake_docker(args, **kwargs):
+            if "buzz.isolation.max_app" in " ".join(args):
+                return subprocess.CompletedProcess([], 0, stdout="1\n")
+            return subprocess.CompletedProcess([], 0, stdout="")
+
+        with mock.patch.dict(os.environ, env, clear=True),              mock.patch.object(pilot, "docker", side_effect=fake_docker) as docker_mock,              mock.patch.object(pilot.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("127.0.0.1", 443))]),              mock.patch.object(pilot.subprocess, "call", return_value=0) as launch:
+            self.assertEqual(pilot.start("sha256:" + "a" * 64), 0)
+            args = launch.call_args.args[0]
+            self.assertIn("127.0.0.1:8080:8080", args)
+            self.assertNotIn("8080:8080", args)
+            self.assertIn('BUZZ_PILOT_RELAY_TARGET="/run/buzz-tunnel/relay.sock"', args)
+            self.assertTrue(any("target=/run/buzz-tunnel" in a for a in args))
+            for call in docker_mock.call_args_list:
+                self.assertNotEqual(call.args[0][:2], ["network", "inspect"])
+
 if __name__ == "__main__":
     unittest.main()
