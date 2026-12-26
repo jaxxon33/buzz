@@ -6,7 +6,7 @@ use crate::client::{normalize_events, normalize_write_response, BuzzClient};
 use crate::error::CliError;
 use crate::validate::{
     infer_language, parse_event_id, parse_uuid, read_or_stdin, truncate_diff,
-    validate_content_size, validate_hex64, validate_uuid, MAX_DIFF_BYTES,
+    validate_content_size, validate_hex64, validate_uuid, MAX_CONTENT_BYTES, MAX_DIFF_BYTES,
 };
 use buzz_sdk::mentions::{
     extract_at_mentions_with_known, extract_nostr_uris, strip_code_regions, MENTION_CAP,
@@ -608,6 +608,23 @@ pub struct SendMessageParams {
     pub mentions: Vec<String>,
 }
 
+// Stop after the first excess byte, even if a pipe never reaches EOF.
+// Check the byte count before decoding a possibly split UTF-8 character.
+fn read_message_input(input: impl std::io::Read) -> Result<String, CliError> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    input
+        .take(MAX_CONTENT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| CliError::Other(format!("failed to read stdin: {e}")))?;
+    if bytes.len() > MAX_CONTENT_BYTES {
+        return Err(CliError::Usage(format!(
+            "content exceeds maximum size ({MAX_CONTENT_BYTES} bytes)"
+        )));
+    }
+    String::from_utf8(bytes).map_err(|e| CliError::Other(format!("failed to read stdin: {e}")))
+}
+
 pub async fn cmd_send_message(
     client: &BuzzClient,
     mut p: SendMessageParams,
@@ -616,7 +633,9 @@ pub async fn cmd_send_message(
     // jam shell-metacharacter-heavy text (backticks, $vars, etc.) through argv
     // quoting — the source of countless self-inflicted command-substitution
     // bugs for agent and human users alike.
-    p.content = read_or_stdin(&p.content)?;
+    if p.content == "-" {
+        p.content = read_message_input(std::io::stdin().lock())?;
+    }
     validate_content_size(&p.content)?;
     if let Some(ref r) = p.reply_to {
         validate_hex64(r)?;
@@ -1055,6 +1074,21 @@ pub async fn dispatch(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn message_input_accepts_exact_limit_with_final_newline() {
+        let body = format!("{}\n", "a".repeat(super::MAX_CONTENT_BYTES - 1));
+        assert_eq!(super::read_message_input(body.as_bytes()).unwrap(), body);
+    }
+
+    #[test]
+    fn message_input_stops_at_first_extra_byte_even_inside_utf8() {
+        let body = format!("{}😀tail", "a".repeat(super::MAX_CONTENT_BYTES));
+        let mut input = std::io::Cursor::new(body.as_bytes());
+        let result = super::read_message_input(&mut input);
+        assert!(matches!(result, Err(super::CliError::Usage(_))));
+        assert_eq!(input.position(), super::MAX_CONTENT_BYTES as u64 + 1);
+    }
+
     use super::{
         channel_id_from_event, cmd_get_thread, event_mention_pubkeys, find_root_from_tags,
         match_profiles_by_name, merge_message_mentions, missing_members,
