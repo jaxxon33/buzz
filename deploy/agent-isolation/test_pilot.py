@@ -444,6 +444,7 @@ class UnixTunnelAndLoopbackPolicy(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 sock_path = os.path.join(tmp, "relay.sock")
                 with pilot.UnixTunnel(sock_path, upstream.getsockname()) as host_hop:
+                    self.assertEqual(os.stat(sock_path).st_mode & 0o777, 0o600)
                     host_hop.start()
                     try:
                         with pilot.Tunnel(("127.0.0.1", 0), sock_path) as local_hop:
@@ -458,6 +459,65 @@ class UnixTunnelAndLoopbackPolicy(unittest.TestCase):
                         host_hop.shutdown()
                 self.assertFalse(os.path.exists(sock_path))
             worker.join(timeout=5)
+
+    def test_unix_tunnel_rejects_mismatched_peer_uid_before_dialing_upstream(self):
+        dialed = threading.Event()
+        with socket.create_server(("127.0.0.1", 0)) as upstream:
+            upstream.settimeout(0.3)
+
+            def accept_once():
+                try:
+                    conn, _ = upstream.accept()
+                    dialed.set()
+                    conn.close()
+                except TimeoutError:
+                    pass
+
+            worker = threading.Thread(target=accept_once, daemon=True)
+            worker.start()
+            with tempfile.TemporaryDirectory() as tmp:
+                sock_path = os.path.join(tmp, "relay.sock")
+                wrong_uid = os.getuid() + 100
+                with pilot.UnixTunnel(sock_path, upstream.getsockname(), allowed_uid=wrong_uid) as host_hop:
+                    # World bits must remain zero even for cross-UID sockets.
+                    self.assertEqual(os.stat(sock_path).st_mode & 0o007, 0)
+                    host_hop.start()
+                    try:
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                            client.settimeout(2)
+                            client.connect(sock_path)
+                            try:
+                                client.sendall(b"blocked")
+                                self.assertEqual(client.recv(64), b"")
+                            except (BrokenPipeError, ConnectionResetError):
+                                pass
+                    finally:
+                        host_hop.shutdown()
+            worker.join(timeout=2)
+            self.assertFalse(dialed.is_set())
+
+    def test_tunnel_mount_restricts_directory_and_socket_permissions_to_container_uid(self):
+        from contextlib import ExitStack
+        import stat
+        pilot.configure("max")
+        with ExitStack() as cleanup:
+            args = pilot.tunnel_mount(cleanup, ("127.0.0.1", 443))
+            mount_spec = next(a for a in args if "target=/run/buzz-tunnel" in a)
+            self.assertIn(",readonly", mount_spec)
+            source = dict(part.split("=", 1) for part in mount_spec.split(",") if "=" in part)["source"]
+            sock_dir = Path(source)
+            sock_file = sock_dir / "relay.sock"
+            self.assertEqual(stat.S_IMODE(sock_dir.parent.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(sock_dir.stat().st_mode) & 0o007, 0)
+            self.assertEqual(stat.S_IMODE(sock_file.stat().st_mode) & 0o007, 0)
+            self.assertIn(b"", os.getxattr(str(sock_dir), "system.posix_acl_access"))
+            self.assertIn(b"", os.getxattr(str(sock_file), "system.posix_acl_access"))
+            # Verify audit_tunnel_mounts accepts this read-only mount and rejects writable mounts.
+            valid = {"Type": "bind", "Destination": "/run/buzz-tunnel", "Source": str(sock_dir), "RW": False}
+            other = {"Type": "volume", "Destination": "/workspace", "Name": "w", "RW": True}
+            self.assertEqual(pilot.audit_tunnel_mounts([other, valid], pilot.NAME), [other])
+            with self.assertRaises(ValueError):
+                pilot.audit_tunnel_mounts([{**valid, "RW": True}], pilot.NAME)
 
     def test_max_publishes_loopback_only_and_uses_private_unix_tunnel(self):
         pilot.configure("max")
@@ -475,15 +535,19 @@ class UnixTunnelAndLoopbackPolicy(unittest.TestCase):
                 return subprocess.CompletedProcess([], 0, stdout="1\n")
             return subprocess.CompletedProcess([], 0, stdout="")
 
-        with mock.patch.dict(os.environ, env, clear=True),              mock.patch.object(pilot, "docker", side_effect=fake_docker) as docker_mock,              mock.patch.object(pilot.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("127.0.0.1", 443))]),              mock.patch.object(pilot.subprocess, "call", return_value=0) as launch:
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(pilot, "docker", side_effect=fake_docker) as docker_mock, \
+             mock.patch.object(pilot.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("127.0.0.1", 443))]), \
+             mock.patch.object(pilot.subprocess, "call", return_value=0) as launch:
             self.assertEqual(pilot.start("sha256:" + "a" * 64), 0)
             args = launch.call_args.args[0]
             self.assertIn("127.0.0.1:8080:8080", args)
             self.assertNotIn("8080:8080", args)
             self.assertIn('BUZZ_PILOT_RELAY_TARGET="/run/buzz-tunnel/relay.sock"', args)
-            self.assertTrue(any("target=/run/buzz-tunnel" in a for a in args))
+            self.assertTrue(any("target=/run/buzz-tunnel,readonly" in a for a in args))
             for call in docker_mock.call_args_list:
                 self.assertNotEqual(call.args[0][:2], ["network", "inspect"])
+
 
 if __name__ == "__main__":
     unittest.main()

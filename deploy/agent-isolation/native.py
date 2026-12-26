@@ -103,7 +103,7 @@ def audit(name, prefix=None):
     }
     if pilot.AGENT == 'claude-opus':
         expected.add(('/home/paul/.config/desktop-mcp', prefix + '-desktop', False))
-    mounts = shared_prompt.audit_mounts(hive_secrets.audit_mounts(data['Mounts'], pilot.AGENT))
+    mounts = pilot.audit_tunnel_mounts(shared_prompt.audit_mounts(hive_secrets.audit_mounts(data['Mounts'], pilot.AGENT)), pilot.NAME)
     actual = {(m['Destination'], m.get('Name'), m['RW']) for m in mounts if m['Type'] != 'tmpfs'}
     if actual != expected or any(m['Type'] not in {'volume', 'tmpfs'} for m in mounts):
         raise ValueError('Unexpected native mount authority')

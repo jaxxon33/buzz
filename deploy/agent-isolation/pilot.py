@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
-import shutil
+import stat
 import subprocess
 import tempfile
 import sys
@@ -18,7 +18,7 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
-from relay_tunnel import Tunnel, UnixTunnel
+from relay_tunnel import Tunnel, UnixTunnel, set_uid_acl
 import workspace
 import hive_secrets
 import shared_prompt
@@ -263,24 +263,62 @@ def start(image):
 CONTAINER_TUNNEL_DIR = "/run/buzz-tunnel"
 
 
+def _tunnel_parent_dir(cleanup):
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+    try:
+        info = runtime.lstat()
+        if stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700:
+            parent = runtime / "buzz-tunnels"
+            if not parent.exists() and not parent.is_symlink():
+                parent.mkdir(mode=0o700)
+            pinfo = parent.lstat()
+            if stat.S_ISDIR(pinfo.st_mode) and pinfo.st_uid == os.getuid() and stat.S_IMODE(pinfo.st_mode) == 0o700:
+                return parent
+    except OSError:
+        pass
+    parent = Path(tempfile.mkdtemp(prefix="buzz-tunnels-"))
+    os.chmod(parent, 0o700)
+    cleanup.callback(shutil.rmtree, parent, True)
+    return parent
+
+
 def tunnel_mount(cleanup, relay_target, model_target=None):
-    """Bind per-container host Unix domain sockets so tunnels never listen on docker0."""
-    sock_dir = tempfile.mkdtemp(prefix=f"buzz-tunnel-{NAME}-")
-    os.chmod(sock_dir, 0o711)
+    """Bind per-container host Unix domain sockets restricted to the container UID."""
+    parent = _tunnel_parent_dir(cleanup)
+    sock_dir = Path(tempfile.mkdtemp(prefix=f"{NAME}-", dir=parent))
+    os.chmod(sock_dir, 0o700)
     cleanup.callback(shutil.rmtree, sock_dir, True)
-    relay_tunnel = cleanup.enter_context(UnixTunnel(Path(sock_dir) / "relay.sock", relay_target))
+    relay_tunnel = cleanup.enter_context(UnixTunnel(sock_dir / "relay.sock", relay_target, allowed_uid=UID))
     relay_tunnel.start()
     cleanup.callback(relay_tunnel.shutdown)
     args = [
-        "--mount", f"type=bind,source={sock_dir},target={CONTAINER_TUNNEL_DIR}",
+        "--mount", f"type=bind,source={sock_dir},target={CONTAINER_TUNNEL_DIR},readonly",
         "--env", "BUZZ_PILOT_RELAY_TARGET=" + json.dumps(f"{CONTAINER_TUNNEL_DIR}/relay.sock"),
     ]
     if model_target is not None:
-        model_tunnel = cleanup.enter_context(UnixTunnel(Path(sock_dir) / "model.sock", model_target))
+        model_tunnel = cleanup.enter_context(UnixTunnel(sock_dir / "model.sock", model_target, allowed_uid=UID))
         model_tunnel.start()
         cleanup.callback(model_tunnel.shutdown)
         args += ["--env", "BUZZ_PILOT_MODEL_TARGET=" + json.dumps(f"{CONTAINER_TUNNEL_DIR}/model.sock")]
+    if UID != os.getuid():
+        set_uid_acl(sock_dir, UID, 7, 1)
     return args
+
+
+def audit_tunnel_mounts(mounts, container_name=None):
+    """Validate at most one read-only per-container tunnel bind mount and return all others."""
+    expected_prefix = (container_name or NAME) + "-"
+    remaining = []
+    found = False
+    for mount in mounts:
+        if mount.get("Destination") != CONTAINER_TUNNEL_DIR:
+            remaining.append(mount)
+            continue
+        source = Path(mount.get("Source", ""))
+        if found or mount.get("Type") != "bind" or mount.get("RW") is not False or not source.name.startswith(expected_prefix):
+            raise ValueError("Container tunnel mount does not match the per-container read-only socket boundary")
+        found = True
+    return remaining
 
 
 def systemctl(*args, timeout=120):
