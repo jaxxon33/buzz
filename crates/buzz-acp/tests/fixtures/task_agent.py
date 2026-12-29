@@ -46,6 +46,8 @@ for line in sys.stdin:
         result = {"protocolVersion": int(os.environ.get("TASK_AGENT_PROTOCOL", "2")),
                   "agentInfo": {"name": "task-test"}, "agentCapabilities": {}}
     elif method == "session/new":
+        if mode == "slow-models":
+            time.sleep(11)  # Longer than the 10s helper budget, within the session budget.
         if mode == "session-hang":
             time.sleep(120)
         result = {"sessionId": "fresh-" + str(os.getpid()), "configOptions": options, "modes": {"availableModes": [{"id": "bypassPermissions"}]}}

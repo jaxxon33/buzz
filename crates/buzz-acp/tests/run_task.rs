@@ -773,3 +773,28 @@ fn cursor_standard_checks_full_snapshot_before_prompting() {
         );
     }
 }
+
+#[test]
+fn models_allows_a_session_to_outlast_the_short_helper_timeout() {
+    let f = Fixture::new();
+    let output = Command::new(env!("CARGO_BIN_EXE_buzz-acp"))
+        .args(["models", "--check", "--agent-command", "python3"])
+        .arg("--agent-args")
+        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/task_agent.py"))
+        .env("TASK_AGENT_LOG", f.dir.join("wire.jsonl"))
+        .env("TASK_AGENT_MODE", "slow-models")
+        .env("BUZZ_ACP_MODEL", "chosen")
+        .env("BUZZ_ACP_EFFORT_LEVEL", "high")
+        .env_remove("BUZZ_PRIVATE_KEY")
+        .env_remove("BUZZ_RELAY_URL")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "nostr.keyfile")
+        .env("GIT_CONFIG_VALUE_0", "none")
+        .current_dir(&f.dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let wire = f.wire();
+    assert!(wire.iter().any(|v| v["method"] == "session/new"));
+    assert!(wire.iter().all(|v| v["method"] != "session/prompt"));
+}
