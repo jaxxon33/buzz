@@ -73,7 +73,7 @@ def audit(pilot, name, image, network='bridge'):
             host['SecurityOpt'] != ['no-new-privileges:true'] or data['AppArmorProfile'] != 'docker-default' or
             host['Memory'] != 4 * 1024 ** 3 or host['NanoCpus'] != 2 * 10 ** 9 or host['PidsLimit'] != 512):
         raise ValueError('Claude launch authority differs from its private worker boundary')
-    mounts = shared_prompt.audit_mounts(hive_secrets.audit_mounts(data['Mounts'], pilot.AGENT))
+    mounts = pilot.audit_tunnel_mounts(shared_prompt.audit_mounts(hive_secrets.audit_mounts(data['Mounts'], pilot.AGENT)), pilot.NAME)
     actual = {(item['Destination'], item.get('Name'), item['RW']) for item in mounts if item['Type'] != 'tmpfs'}
     expected = {('/workspace', pilot.VOLUME, True), ('/home/paul', pilot.NAME + '-home', True)}
     if actual != expected or any(item['Type'] not in {'volume', 'tmpfs'} for item in mounts):
@@ -94,18 +94,13 @@ def start(pilot, image):
         raise ValueError('Missing relay hostname')
     address = socket.getaddrinfo(relay, 443, family=socket.AF_INET,
                                  type=socket.SOCK_STREAM)[0][4][0]
-    bridge = pilot.docker(['network', 'inspect', 'bridge', '--format',
-                          '{{(index .IPAM.Config 0).Gateway}}'], capture_output=True, text=True).stdout.strip()
     args += ['--add-host', relay + ':127.0.0.1']
     for key in sorted(key for key in forwarded(pilot) if os.environ.get(key)):
         args += ['--env', key]
     with ExitStack() as cleanup:
         args += cleanup.enter_context(hive_secrets.delivery(pilot.AGENT, pilot.NAME))
         args += shared_prompt.launch_args()
-        tunnel = cleanup.enter_context(pilot.Tunnel((bridge, 0), (address, 443)))
-        port = tunnel.start()
-        cleanup.callback(tunnel.shutdown)
-        args += ['--env', 'BUZZ_PILOT_RELAY_TARGET=' + json.dumps([bridge, port])]
+        args += pilot.tunnel_mount(cleanup, (address, 443))
         return subprocess.call(['docker', *args, image])
 
 
