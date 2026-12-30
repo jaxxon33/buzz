@@ -126,6 +126,10 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
+      # rust-cache deletes the files under target/ but keeps the folders, and
+      # sherpa-onnx-sys skips its download whenever its lib folder exists.
+      - name: Remove emptied voice library folder
+        run: rm -rf target/sherpa-onnx-prebuilt
       - name: Install cargo-nextest
         uses: taiki-e/install-action@0fd46367812ee04360509b4169d9f659d6892bb2 # v2.79.15
         with:
