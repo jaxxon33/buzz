@@ -21,6 +21,7 @@ on:
       - 'desktop/src-tauri/src/mesh_llm/**'
       - 'scripts/ci-mesh-lifecycle-smoke.sh'
       - 'scripts/start-relay-for-tests.sh'
+      - '.github/ci/minio.yml'
       - '.github/workflows/mesh-lifecycle.yml'
   pull_request:
     paths:
@@ -33,6 +34,7 @@ on:
       - 'desktop/src-tauri/src/mesh_llm/**'
       - 'scripts/ci-mesh-lifecycle-smoke.sh'
       - 'scripts/start-relay-for-tests.sh'
+      - '.github/ci/minio.yml'
       - '.github/workflows/mesh-lifecycle.yml'
   workflow_dispatch:
 
@@ -42,6 +44,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  COMPOSE_FILE: docker-compose.yml:.github/ci/minio.yml
 
 jobs:
   lifecycle-smoke:
