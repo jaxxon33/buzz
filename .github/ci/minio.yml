@@ -1,0 +1,9 @@
+# CI only. The original Docker Hub repositories no longer serve these images.
+# Pin the original release digests so the mirror cannot substitute a rebuild.
+services:
+  minio:
+    # RELEASE.2025-09-07T16-13-09Z
+    image: ghcr.io/netvark/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e
+  minio-init:
+    # RELEASE.2025-08-13T08-35-41Z
+    image: ghcr.io/netvark/mc@sha256:a7fe349ef4bd8521fb8497f55c6042871b2ae640607cf99d9bede5e9bdf11727
