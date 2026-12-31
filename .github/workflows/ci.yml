@@ -909,7 +909,10 @@ jobs:
       - name: Test
         run: cd mobile && flutter test
       - name: Build Android debug APK
-        run: just mobile-build-android
+        # Gradle 8.14 cannot run on the runner's default Java 25.
+        run: |
+          flutter config --jdk-dir "$JAVA_HOME_17_X64"
+          just mobile-build-android
 
   security:
     name: Security
