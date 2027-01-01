@@ -68,7 +68,11 @@ function StateView<T>({
   children: (data: T) => ReactNode;
 }) {
   if (resource.loading && !resource.data)
-    return <div className="state">Loading…</div>;
+    return (
+      <div className="state" role="status" aria-live="polite" aria-busy="true">
+        Loading…
+      </div>
+    );
   if (resource.error && !resource.data) {
     const forbidden =
       resource.error instanceof ApiFailure && resource.error.status === 403;
@@ -347,20 +351,27 @@ function FeedbackList() {
                             <span>Received</span>
                             <time>{date(item.receivedAt)}</time>
                           </div>
-                          <Link
-                            href={`/feedback/${item.id}`}
-                            className="record-open-link"
-                          >
-                            <span className="visually-hidden">
-                              Open feedback from {item.communityHost}
-                            </span>
+                          <span className="record-open-link" aria-hidden="true">
                             <ArrowIcon />
-                          </Link>
+                          </span>
                         </article>
                       ))}
                     </div>
                   ) : (
-                    <div className="state">No matching feedback.</div>
+                    <div className="state">
+                      <p>No matching feedback.</p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setQuery("");
+                          setCommunity("all");
+                          setTimeRange("all");
+                          setStatusFilter("all");
+                        }}
+                      >
+                        Clear filters
+                      </button>
+                    </div>
                   )}
                 </>
               )}
@@ -812,6 +823,9 @@ export function App() {
   );
   return (
     <div className="app">
+      <a href="#main-content" className="skip-link">
+        Skip to main content
+      </a>
       <header className="app-header">
         <Link href="/reports" className="brand">
           <span className="brand-mark">
@@ -821,7 +835,7 @@ export function App() {
             Buzz <b>Admin</b>
           </span>
         </Link>
-        <nav>
+        <nav aria-label="Admin sections">
           <Link href="/reports" className="nav-link" activeWhenNested>
             <ReportIcon /> Reports
           </Link>
@@ -830,7 +844,9 @@ export function App() {
           </Link>
         </nav>
       </header>
-      <main>{content}</main>
+      <main id="main-content" tabIndex={-1}>
+        {content}
+      </main>
     </div>
   );
 }
