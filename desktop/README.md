@@ -16,7 +16,11 @@ Desktop chat shell with:
 - `pnpm typecheck` - TypeScript checks
 - `pnpm lint` - Biome lint
 - `pnpm format` - Biome format (write)
-- `pnpm check` - Biome check
+- `pnpm check` - Biome check, plus `pnpm check:px-text` (no px-based text sizing) and `pnpm check:pubkey-truncation` (pubkey display rules)
+- `pnpm test` - run unit tests (Node test runner over `src/**/*.test.mjs`)
+- `pnpm test:e2e` - build the e2e bundle and run the full Playwright suite
+- `pnpm test:e2e:smoke` - build the e2e bundle and run only the Playwright smoke project
+- `pnpm preview` - preview the production frontend build locally
 
 ## Structure
 
