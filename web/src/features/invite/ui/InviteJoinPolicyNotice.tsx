@@ -1,6 +1,6 @@
 import * as React from "react";
 
-type InviteJoinPolicy = {
+export type InviteJoinPolicy = {
   terms_markdown?: string;
   privacy_markdown?: string;
   age_attestation_required: boolean;
@@ -32,18 +32,20 @@ function PolicyCheckbox({
         type="checkbox"
       />
       <label
-        className="flex cursor-pointer items-start gap-3 rounded-sm text-left text-xs leading-5 text-black/60 peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-black"
+        className="flex cursor-pointer items-start gap-3 rounded-sm text-left text-xs leading-5 text-black/70 peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-black dark:text-white/75 dark:peer-focus-visible:outline-white"
         htmlFor={id}
       >
         <span
           aria-hidden="true"
           className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-[background-color,border-color] duration-150 motion-reduce:transition-none ${
-            checked ? "border-black bg-black" : "border-black/40 bg-white"
+            checked
+              ? "border-black bg-black text-white dark:border-white dark:bg-white dark:text-black"
+              : "border-black/45 bg-white text-white dark:border-white/45 dark:bg-[#141518] dark:text-black"
           }`}
         >
           <svg
             aria-hidden="true"
-            className="h-3 w-3 text-white"
+            className="h-3 w-3"
             fill="none"
             viewBox="0 0 16 16"
           >
@@ -64,7 +66,7 @@ function PolicyCheckbox({
             />
           </svg>
         </span>
-        <span>{children}</span>
+        <span className="min-w-0 break-words">{children}</span>
       </label>
     </div>
   );
@@ -83,7 +85,11 @@ export function InviteJoinPolicyNotice({
   agreementConfirmed: boolean;
   onAgeConfirmedChange: (checked: boolean) => void;
   onAgreementConfirmedChange: (checked: boolean) => void;
-  onShowDocument: (title: string, markdown: string) => void;
+  onShowDocument: (
+    title: string,
+    markdown: string,
+    trigger: HTMLElement | null,
+  ) => void;
   policy: InviteJoinPolicy;
 }) {
   const stopLabelActivation = (
@@ -93,12 +99,12 @@ export function InviteJoinPolicyNotice({
   ) => {
     event.preventDefault();
     event.stopPropagation();
-    onShowDocument(title, markdown);
+    onShowDocument(title, markdown, event.currentTarget);
   };
 
   return (
     <div
-      className="w-full space-y-3 rounded-xl border border-black/10 bg-black/[0.03] p-4 text-left"
+      className="w-full space-y-3 rounded-xl border border-black/15 bg-black/[0.03] p-4 text-left dark:border-white/15 dark:bg-white/5"
       data-testid="invite-join-policy-notice"
     >
       {policy.age_attestation_required ? (
@@ -120,7 +126,7 @@ export function InviteJoinPolicyNotice({
           I agree to the Buzz{" "}
           {policy.terms_markdown ? (
             <button
-              className="text-black no-underline underline-offset-4 hover:text-black/70 hover:underline focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-black"
+              className="rounded-xs text-black no-underline underline-offset-4 hover:text-black/70 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-black dark:text-white dark:hover:text-white/75 dark:focus-visible:outline-white"
               type="button"
               onClick={(event) =>
                 stopLabelActivation(
@@ -138,7 +144,7 @@ export function InviteJoinPolicyNotice({
           and{" "}
           {policy.privacy_markdown ? (
             <button
-              className="text-black no-underline underline-offset-4 hover:text-black/70 hover:underline focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-black"
+              className="rounded-xs text-black no-underline underline-offset-4 hover:text-black/70 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-black dark:text-white dark:hover:text-white/75 dark:focus-visible:outline-white"
               type="button"
               onClick={(event) =>
                 stopLabelActivation(

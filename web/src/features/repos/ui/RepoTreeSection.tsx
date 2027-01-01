@@ -12,15 +12,12 @@ function TreeRow({
   preview: boolean;
 }) {
   if (entry.type === "tree") {
-    // Sub-tree navigation is deferred — show folders as visibly non-clickable
-    // so the affordance matches the behaviour.
     return (
-      <div
-        className="flex items-center gap-2 border-b border-black/10 px-3 py-2 text-sm text-black/60 last:border-b-0 dark:border-white/10 dark:text-white/60"
-        aria-disabled="true"
-      >
-        <Folder className="h-4 w-4 shrink-0 text-black/50 dark:text-white/50" />
-        <span className="font-medium">{entry.name}</span>
+      <div className="flex min-w-0 items-center gap-2 border-b border-black/10 px-3 py-2 text-sm text-black/70 last:border-b-0 dark:border-white/10 dark:text-white/75">
+        <Folder className="h-4 w-4 shrink-0 text-black/65 dark:text-white/70" />
+        <span className="min-w-0 truncate font-medium" title={entry.name}>
+          {entry.name}
+        </span>
       </div>
     );
   }
@@ -30,10 +27,12 @@ function TreeRow({
       to="/repos/$repoId/blob/$"
       params={{ repoId, _splat: entry.name }}
       search={preview ? { preview: "repositories" } : undefined}
-      className="flex items-center gap-2 border-b border-black/10 px-3 py-2 text-sm text-black last:border-b-0 hover:bg-black/5 dark:border-white/10 dark:text-white dark:hover:bg-white/5"
+      className="flex min-w-0 items-center gap-2 border-b border-black/10 px-3 py-2 text-sm text-black last:border-b-0 hover:bg-black/5 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-black dark:border-white/10 dark:text-white dark:hover:bg-white/5 dark:focus-visible:ring-white"
     >
-      <File className="h-4 w-4 shrink-0 text-black/50 dark:text-white/50" />
-      <span>{entry.name}</span>
+      <File className="h-4 w-4 shrink-0 text-black/65 dark:text-white/70" />
+      <span className="min-w-0 truncate" title={entry.name}>
+        {entry.name}
+      </span>
     </Link>
   );
 }
@@ -51,15 +50,20 @@ export function RepoTreeSection({
 }) {
   if (isLoading) {
     return (
-      <div className="mt-8">
+      <div
+        role="status"
+        aria-busy="true"
+        aria-label="Loading repository files"
+        className="mt-8"
+      >
         <div className="rounded-lg border border-black/10 dark:border-white/10">
           {["sk-1", "sk-2", "sk-3", "sk-4", "sk-5"].map((key) => (
             <div
               key={key}
               className="flex items-center gap-2 border-b border-black/10 px-3 py-2 last:border-b-0 dark:border-white/10"
             >
-              <div className="h-4 w-4 animate-pulse rounded bg-black/10 dark:bg-white/10" />
-              <div className="h-4 w-32 animate-pulse rounded bg-black/10 dark:bg-white/10" />
+              <div className="h-4 w-4 shrink-0 animate-pulse rounded bg-black/10 dark:bg-white/10" />
+              <div className="h-4 w-full max-w-32 animate-pulse rounded bg-black/10 dark:bg-white/10" />
             </div>
           ))}
         </div>
@@ -67,7 +71,13 @@ export function RepoTreeSection({
     );
   }
 
-  if (!entries || entries.length === 0) return null;
+  if (!entries || entries.length === 0) {
+    return (
+      <div className="mt-8 rounded-lg border border-black/10 bg-white/50 p-6 text-center text-sm text-black/70 dark:border-white/10 dark:bg-white/5 dark:text-white/75">
+        No files found in this branch.
+      </div>
+    );
+  }
 
   return (
     <div className="mt-8">

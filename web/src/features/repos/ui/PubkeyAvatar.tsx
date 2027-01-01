@@ -22,15 +22,17 @@ export function PubkeyAvatar({
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <div
-          className={`flex items-center justify-center rounded-lg font-medium text-white ${sizeClasses}`}
-          style={{ backgroundColor: `hsl(${hue}, 55%, 45%)` }}
+        <button
+          type="button"
+          aria-label={`Public key ${pubkey}`}
+          className={`flex items-center justify-center rounded-lg font-medium text-white focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-black focus-visible:ring-offset-2 focus-visible:ring-offset-[#F3F3F3] dark:focus-visible:ring-white dark:focus-visible:ring-offset-[#171717] ${sizeClasses}`}
+          style={{ backgroundColor: `hsl(${hue}, 55%, 28%)` }}
         >
           {pubkey.slice(0, 2)}
-        </div>
+        </button>
       </TooltipTrigger>
       <TooltipContent>
-        <span className="font-mono text-xs">{pubkey}</span>
+        <span className="font-mono text-xs break-all">{pubkey}</span>
       </TooltipContent>
     </Tooltip>
   );

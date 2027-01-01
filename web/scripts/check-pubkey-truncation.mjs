@@ -14,9 +14,9 @@ const rules = [
 
 const overrides = new Set([
   // Avatar fallback initials — two glyphs inside an avatar disc.
-  "src/features/repos/ui/PubkeyAvatar.tsx:29",
+  "src/features/repos/ui/PubkeyAvatar.tsx:31",
   // Array window (first N pubkeys), not string truncation.
-  "src/features/repos/ui/OrgSidebar.tsx:22",
+  "src/features/repos/ui/OrgSidebar.tsx:28",
 ]);
 
 await runPubkeyTruncationCheck({

@@ -7,7 +7,7 @@ import {
   MessageSquare,
   Users,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { type KeyboardEvent, useEffect, useRef, useState } from "react";
 import { Link, useParams } from "@tanstack/react-router";
 import { toast } from "sonner";
 
@@ -46,18 +46,18 @@ function CopyableUrl({ url }: { url: string }) {
   }
 
   return (
-    <div className="flex items-center gap-2 rounded-md border border-black/10 bg-white px-3 py-2 dark:border-white/10 dark:bg-white/5">
+    <div className="flex min-w-0 items-center gap-2 rounded-md border border-black/15 bg-white px-3 py-2 dark:border-white/15 dark:bg-white/5">
       <code className="min-w-0 flex-1 truncate text-sm text-black dark:text-white">
         {url}
       </code>
       <button
         type="button"
         onClick={handleCopy}
-        className="shrink-0 text-black/50 hover:text-black dark:text-white/50 dark:hover:text-white"
+        className="shrink-0 rounded-sm p-1 text-black/70 hover:text-black focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-black focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:text-white/75 dark:hover:text-white dark:focus-visible:ring-white dark:focus-visible:ring-offset-[#171717]"
         aria-label="Copy clone URL"
       >
         {copied ? (
-          <Check className="h-4 w-4 text-green-500" />
+          <Check className="h-4 w-4 text-green-600 dark:text-green-400" />
         ) : (
           <Copy className="h-4 w-4" />
         )}
@@ -68,11 +68,16 @@ function CopyableUrl({ url }: { url: string }) {
 
 function DetailSkeleton() {
   return (
-    <div className="flex w-full flex-1 gap-8 bg-[#F3F3F3] px-4 py-8 dark:bg-[#171717]">
+    <div
+      role="status"
+      aria-busy="true"
+      aria-label="Loading repository"
+      className="flex w-full flex-1 flex-col gap-8 bg-[#F3F3F3] px-4 py-8 dark:bg-[#171717] lg:flex-row"
+    >
       <div className="min-w-0 flex-1">
         <div className="h-5 w-24 animate-pulse rounded bg-black/10 dark:bg-white/10" />
-        <div className="mt-6 h-8 w-64 animate-pulse rounded bg-black/10 dark:bg-white/10" />
-        <div className="mt-3 h-5 w-96 animate-pulse rounded bg-black/10 dark:bg-white/10" />
+        <div className="mt-6 h-8 w-full max-w-64 animate-pulse rounded bg-black/10 dark:bg-white/10" />
+        <div className="mt-3 h-5 w-full max-w-96 animate-pulse rounded bg-black/10 dark:bg-white/10" />
         <div className="mt-8 space-y-3">
           <div className="h-4 w-32 animate-pulse rounded bg-black/10 dark:bg-white/10" />
           <div className="h-10 w-full animate-pulse rounded bg-black/10 dark:bg-white/10" />
@@ -89,7 +94,7 @@ function BackToRepositories({
   mockPreview?: boolean;
 }) {
   const className =
-    "inline-flex items-center gap-1 text-sm text-black/60 hover:text-black dark:text-white/60 dark:hover:text-white";
+    "inline-flex items-center gap-1 rounded-xs text-sm text-black/70 hover:text-black focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-black focus-visible:ring-offset-2 focus-visible:ring-offset-[#F3F3F3] dark:text-white/75 dark:hover:text-white dark:focus-visible:ring-white dark:focus-visible:ring-offset-[#171717]";
   const content = (
     <>
       <ArrowLeft className="h-4 w-4" />
@@ -109,6 +114,7 @@ function BackToRepositories({
 }
 
 type Tab = "code" | "commits";
+const TAB_ORDER: readonly Tab[] = ["code", "commits"];
 
 function RepoTabs({
   repoId,
@@ -130,29 +136,74 @@ function RepoTabs({
   preview: boolean;
 }) {
   const [tab, setTab] = useState<Tab>("code");
+  const codeTabRef = useRef<HTMLButtonElement>(null);
+  const commitsTabRef = useRef<HTMLButtonElement>(null);
+
+  function activateTab(next: Tab) {
+    setTab(next);
+    const ref = next === "code" ? codeTabRef : commitsTabRef;
+    ref.current?.focus();
+  }
+
+  function handleTabKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
+    const currentIndex = TAB_ORDER.indexOf(tab);
+    if (event.key === "ArrowRight") {
+      event.preventDefault();
+      activateTab(TAB_ORDER[(currentIndex + 1) % TAB_ORDER.length]);
+    } else if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      activateTab(
+        TAB_ORDER[(currentIndex - 1 + TAB_ORDER.length) % TAB_ORDER.length],
+      );
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      activateTab(TAB_ORDER[0]);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      activateTab(TAB_ORDER[TAB_ORDER.length - 1]);
+    }
+  }
 
   return (
     <div className="mt-6">
       {/* Tab bar */}
-      <div className="flex gap-1 border-b border-black/10 dark:border-white/10">
+      <div
+        role="tablist"
+        aria-label="Repository sections"
+        className="flex gap-1 border-b border-black/10 dark:border-white/10"
+      >
         <button
+          ref={codeTabRef}
+          id="repo-tab-code"
           type="button"
+          role="tab"
+          aria-selected={tab === "code"}
+          aria-controls="repo-panel-code"
+          tabIndex={tab === "code" ? 0 : -1}
           onClick={() => setTab("code")}
-          className={`px-4 py-2 text-sm font-medium transition-colors ${
+          onKeyDown={handleTabKeyDown}
+          className={`rounded-t-xs px-4 py-2 text-sm font-medium transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-black dark:focus-visible:ring-white ${
             tab === "code"
               ? "border-b-2 border-black text-black dark:border-white dark:text-white"
-              : "text-black/50 hover:text-black dark:text-white/50 dark:hover:text-white"
+              : "text-black/70 hover:text-black dark:text-white/70 dark:hover:text-white"
           }`}
         >
           Code
         </button>
         <button
+          ref={commitsTabRef}
+          id="repo-tab-commits"
           type="button"
+          role="tab"
+          aria-selected={tab === "commits"}
+          aria-controls="repo-panel-commits"
+          tabIndex={tab === "commits" ? 0 : -1}
           onClick={() => setTab("commits")}
-          className={`px-4 py-2 text-sm font-medium transition-colors ${
+          onKeyDown={handleTabKeyDown}
+          className={`rounded-t-xs px-4 py-2 text-sm font-medium transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-black dark:focus-visible:ring-white ${
             tab === "commits"
               ? "border-b-2 border-black text-black dark:border-white dark:text-white"
-              : "text-black/50 hover:text-black dark:text-white/50 dark:hover:text-white"
+              : "text-black/70 hover:text-black dark:text-white/70 dark:hover:text-white"
           }`}
         >
           Commits
@@ -161,7 +212,11 @@ function RepoTabs({
 
       {/* Tab content */}
       {tab === "code" && (
-        <>
+        <div
+          id="repo-panel-code"
+          role="tabpanel"
+          aria-labelledby="repo-tab-code"
+        >
           <RepoTreeSection
             entries={treeEntries}
             isLoading={treeLoading}
@@ -169,10 +224,16 @@ function RepoTabs({
             preview={preview}
           />
           <RepoReadmeSection readme={readme} isLoading={readmeLoading} />
-        </>
+        </div>
       )}
       {tab === "commits" && (
-        <RepoCommitsSection commits={commits} isLoading={commitsLoading} />
+        <div
+          id="repo-panel-commits"
+          role="tabpanel"
+          aria-labelledby="repo-tab-commits"
+        >
+          <RepoCommitsSection commits={commits} isLoading={commitsLoading} />
+        </div>
       )}
     </div>
   );
@@ -190,6 +251,7 @@ export function RepoDetailPage() {
     data: repo,
     isLoading,
     error,
+    refetch,
   } = useRepo(repoId, {
     preview: showMockRepo,
   });
@@ -242,29 +304,57 @@ export function RepoDetailPage() {
 
   if (isLoading) return <DetailSkeleton />;
 
+  if (error && !repo) {
+    return (
+      <div className="flex w-full flex-1 flex-col gap-8 bg-[#F3F3F3] px-4 py-8 text-black dark:bg-[#171717] dark:text-white lg:flex-row">
+        <div className="min-w-0 flex-1">
+          <BackToRepositories />
+          <div role="alert" className="mt-12 text-center">
+            <BookMarked className="mx-auto h-10 w-10 text-black/65 dark:text-white/70" />
+            <h1 className="mt-4 text-xl font-semibold text-black dark:text-white">
+              Could not load repository
+            </h1>
+            <p className="mx-auto mt-1 max-w-md break-words text-sm text-black/70 dark:text-white/75">
+              {error.message}
+            </p>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                void refetch();
+              }}
+              className="mt-4 border-black/15 bg-white text-black hover:bg-black/5 focus-visible:ring-2 focus-visible:ring-black dark:border-white/20 dark:bg-white/5 dark:text-white dark:hover:bg-white/10 dark:focus-visible:ring-white"
+            >
+              Try again
+            </Button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (!repo) {
     return (
-      <div className="flex w-full flex-1 gap-8 bg-[#F3F3F3] px-4 py-8 text-black dark:bg-[#171717] dark:text-white">
+      <div className="flex w-full flex-1 flex-col gap-8 bg-[#F3F3F3] px-4 py-8 text-black dark:bg-[#171717] dark:text-white lg:flex-row">
         <div className="min-w-0 flex-1">
           <BackToRepositories />
           <div className="mt-12 text-center">
-            <BookMarked className="mx-auto h-10 w-10 text-black/50 dark:text-white/50" />
+            <BookMarked className="mx-auto h-10 w-10 text-black/65 dark:text-white/70" />
             <h1 className="mt-4 text-xl font-semibold text-black dark:text-white">
               Repository not found
             </h1>
-            <p className="mt-1 text-sm text-black/60 dark:text-white/60">
-              This repository may have been removed or doesn't exist on this
-              relay.
+            <p className="mt-1 text-sm text-black/70 dark:text-white/75">
+              This repository may have been removed or doesn&apos;t exist on
+              this relay.
             </p>
           </div>
         </div>
-        <aside className="hidden w-72 shrink-0 lg:block" />
       </div>
     );
   }
 
   return (
-    <div className="flex w-full flex-1 gap-8 bg-[#F3F3F3] px-4 py-8 text-black dark:bg-[#171717] dark:text-white">
+    <div className="flex w-full flex-1 flex-col gap-8 bg-[#F3F3F3] px-4 py-8 text-black dark:bg-[#171717] dark:text-white lg:flex-row">
       {/* Main content */}
       <div className="min-w-0 flex-1">
         {/* Back link */}
@@ -277,24 +367,24 @@ export function RepoDetailPage() {
 
         {/* Header */}
         <div className="mt-6">
-          <div className="flex items-center gap-3">
-            <BookMarked className="h-6 w-6 shrink-0 text-black/50 dark:text-white/50" />
-            <h1 className="text-2xl font-semibold tracking-tight text-black dark:text-white">
+          <div className="flex min-w-0 flex-wrap items-center gap-3">
+            <BookMarked className="h-6 w-6 shrink-0 text-black/65 dark:text-white/70" />
+            <h1 className="min-w-0 break-words text-2xl font-semibold tracking-tight text-black dark:text-white">
               {repo.name}
             </h1>
             <Badge
               variant="outline"
-              className="border-black/15 text-black/60 dark:border-white/15 dark:text-white/60"
+              className="shrink-0 border-black/20 text-black/70 dark:border-white/25 dark:text-white/75"
             >
               Public
             </Badge>
           </div>
           {repo.description && (
-            <p className="mt-2 text-sm leading-relaxed text-black/60 dark:text-white/60">
+            <p className="mt-2 break-words text-sm leading-relaxed text-black/70 dark:text-white/75">
               {repo.description}
             </p>
           )}
-          <p className="mt-2 text-xs text-black/50 dark:text-white/50">
+          <p className="mt-2 text-xs text-black/70 dark:text-white/75">
             Updated {relativeTime(repo.createdAt)}
           </p>
         </div>
@@ -304,7 +394,10 @@ export function RepoDetailPage() {
 
         {/* Clone/browse error banner */}
         {browseError && (
-          <div className="mt-6 rounded-md border border-destructive/50 bg-destructive/10 px-4 py-3 text-sm text-destructive">
+          <div
+            role="alert"
+            className="mt-6 break-words rounded-md border border-red-600/40 bg-red-500/10 px-4 py-3 text-sm text-red-800 dark:border-red-400/40 dark:bg-red-500/15 dark:text-red-200"
+          >
             Failed to load repository contents:{" "}
             {browseError instanceof Error
               ? browseError.message
@@ -354,7 +447,7 @@ export function RepoDetailPage() {
             <div className="mt-6">
               <Button
                 variant="outline"
-                className="border-black/10 bg-white text-black hover:bg-black/5 dark:border-white/10 dark:bg-white/5 dark:text-white dark:hover:bg-white/10"
+                className="border-black/15 bg-white text-black hover:bg-black/5 focus-visible:ring-2 focus-visible:ring-black dark:border-white/20 dark:bg-white/5 dark:text-white dark:hover:bg-white/10 dark:focus-visible:ring-white"
                 asChild
               >
                 <a href={safe} target="_blank" rel="noopener noreferrer">
@@ -371,7 +464,7 @@ export function RepoDetailPage() {
           <div className="mt-8">
             <Button
               variant="outline"
-              className="border-black/10 bg-white text-black hover:bg-black/5 dark:border-white/10 dark:bg-white/5 dark:text-white dark:hover:bg-white/10"
+              className="border-black/15 bg-white text-black hover:bg-black/5 focus-visible:ring-2 focus-visible:ring-black dark:border-white/20 dark:bg-white/5 dark:text-white dark:hover:bg-white/10 dark:focus-visible:ring-white"
               asChild
             >
               <a href={`/channels/${repo.channelId}`}>
@@ -384,17 +477,19 @@ export function RepoDetailPage() {
       </div>
 
       {/* Sidebar */}
-      <aside className="hidden w-72 shrink-0 border-l border-black/10 pl-8 dark:border-white/10 lg:block">
+      <aside className="w-full shrink-0 border-t border-black/10 pt-6 dark:border-white/10 lg:w-72 lg:border-t-0 lg:border-l lg:pt-0 lg:pl-8">
         <div className="space-y-6">
-          {/* Open in Buzz */}
-          <ConnectButton className="w-full" />
+          {/* Open in Buzz (desktop only; mobile button sits above header) */}
+          <div className="hidden lg:block">
+            <ConnectButton className="w-full" />
+          </div>
 
           {/* People */}
           <div>
-            <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold text-black dark:text-white">
+            <h2 className="mb-3 flex items-center gap-2 text-sm font-semibold text-black dark:text-white">
               <Users className="h-4 w-4" />
               People
-            </h3>
+            </h2>
             <div className="flex flex-wrap gap-2">
               <PubkeyAvatar pubkey={repo.owner} />
               {repo.contributors

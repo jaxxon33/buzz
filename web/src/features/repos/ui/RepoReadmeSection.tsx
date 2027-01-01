@@ -12,7 +12,12 @@ export function RepoReadmeSection({
 }) {
   if (isLoading) {
     return (
-      <div className="mt-8">
+      <div
+        role="status"
+        aria-busy="true"
+        className="mt-8"
+        aria-label="Loading README"
+      >
         <h2 className="mb-3 flex items-center gap-2 text-sm font-semibold text-black dark:text-white">
           <BookOpen className="h-4 w-4" />
           README
@@ -31,10 +36,12 @@ export function RepoReadmeSection({
   return (
     <div className="mt-8">
       <h2 className="mb-3 flex items-center gap-2 text-sm font-semibold text-black dark:text-white">
-        <BookOpen className="h-4 w-4" />
-        {readme.filename}
+        <BookOpen className="h-4 w-4 shrink-0" />
+        <span className="min-w-0 truncate" title={readme.filename}>
+          {readme.filename}
+        </span>
       </h2>
-      <div className="prose prose-sm dark:prose-invert max-w-none rounded-lg border border-black/10 bg-white/50 p-4 dark:border-white/10 dark:bg-white/5">
+      <div className="prose prose-sm dark:prose-invert max-w-none overflow-x-auto break-words rounded-lg border border-black/10 bg-white/50 p-4 dark:border-white/10 dark:bg-white/5">
         <Markdown remarkPlugins={[remarkGfm]}>{readme.content}</Markdown>
       </div>
     </div>
