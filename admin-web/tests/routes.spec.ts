@@ -316,3 +316,283 @@ test("feedback attachments render from imeta without raw markdown", async ({
     .evaluate((element) => element.getBoundingClientRect().height);
   expect(fileHeight).toBeLessThan(100);
 });
+
+async function measureContrast(
+  page: import("@playwright/test").Page,
+  selector: string,
+) {
+  return page.evaluate((sel) => {
+    const el = document.querySelector(sel);
+    if (!el) throw new Error(`Element not found: ${sel}`);
+
+    const canvas = document.createElement("canvas");
+    canvas.width = 1;
+    canvas.height = 1;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) throw new Error("2D canvas context unavailable");
+
+    const parseRgba = (color: string) => {
+      ctx.clearRect(0, 0, 1, 1);
+      ctx.fillStyle = "rgba(0, 0, 0, 0)";
+      ctx.fillStyle = color;
+      ctx.fillRect(0, 0, 1, 1);
+      const [r, g, b, aByte] = ctx.getImageData(0, 0, 1, 1).data;
+      return { r, g, b, a: aByte / 255 };
+    };
+
+    const blend = (
+      fg: { r: number; g: number; b: number; a: number },
+      bg: { r: number; g: number; b: number },
+    ) => ({
+      r: fg.r * fg.a + bg.r * (1 - fg.a),
+      g: fg.g * fg.a + bg.g * (1 - fg.a),
+      b: fg.b * fg.a + bg.b * (1 - fg.a),
+    });
+
+    const chain: Array<{ r: number; g: number; b: number; a: number }> = [];
+    let cur: Element | null = el;
+    while (cur) {
+      const bg = parseRgba(getComputedStyle(cur).backgroundColor);
+      if (bg.a > 0) chain.push(bg);
+      cur = cur.parentElement;
+    }
+
+    let bgRgb = matchMedia("(prefers-color-scheme: dark)").matches
+      ? { r: 16, g: 19, b: 24 }
+      : { r: 215, g: 231, b: 246 };
+    for (let i = chain.length - 1; i >= 0; i--) {
+      bgRgb = blend(chain[i], bgRgb);
+    }
+
+    const fgRaw = parseRgba(getComputedStyle(el).color);
+    const fgRgb = blend(fgRaw, bgRgb);
+
+    const lum = (c: { r: number; g: number; b: number }) => {
+      const toLin = (v: number) => {
+        const s = v / 255;
+        return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      };
+      return 0.2126 * toLin(c.r) + 0.7152 * toLin(c.g) + 0.0722 * toLin(c.b);
+    };
+
+    const l1 = lum(fgRgb);
+    const l2 = lum(bgRgb);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  }, selector);
+}
+
+test("keyboard navigation: skip link, focus order without duplicate row stops, and clear filters", async ({
+  page,
+}) => {
+  await page.route("**/api/admin/v1/feedback", (route) =>
+    route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify([
+        {
+          id: "fb-1",
+          communityId: "one",
+          communityHost: "design.buzz.xyz",
+          submitterPubkey: "21".repeat(32),
+          category: "bug",
+          bodySummary: "Keyboard test item",
+          receivedAt: new Date().toISOString(),
+        },
+      ]),
+    }),
+  );
+
+  await page.goto("/feedback");
+  await page.keyboard.press("Tab");
+  await expect(
+    page.getByRole("link", { name: "Skip to main content" }),
+  ).toBeFocused();
+
+  // Each feedback card exposes one keyboard link (no duplicate arrow Tab stop).
+  await expect(page.locator(".feedback-record").getByRole("link")).toHaveCount(
+    1,
+  );
+  await expect(page.locator(".record-open-link")).toHaveAttribute(
+    "aria-hidden",
+    "true",
+  );
+
+  // Filtered empty state provides a Clear filters button.
+  await page.getByRole("searchbox", { name: "Search feedback" }).fill("zzz");
+  await expect(page.getByText("No matching feedback.")).toBeVisible();
+  await page.getByRole("button", { name: "Clear filters" }).click();
+  await expect(page.getByText("Keyboard test item")).toBeVisible();
+});
+
+test("loading state exposes status role and aria-busy", async ({ page }) => {
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+
+  await page.route("**/api/admin/v1/reports?**", async (route) => {
+    await pending;
+    await route.fulfill({ contentType: "application/json", body: "[]" });
+  });
+
+  await page.goto("/reports");
+  const status = page.getByRole("status");
+  await expect(status).toHaveText("Loading…");
+  await expect(status).toHaveAttribute("aria-busy", "true");
+  release();
+  await expect(page.getByText("No records.")).toBeVisible();
+});
+
+test("long hosts and messages wrap cleanly on 375px mobile width", async ({
+  page,
+}) => {
+  const longHost =
+    "very-long-unbroken-community-subdomain-name-for-mobile-overflow-test-1234567890.buzz.example.com";
+  const longMessage = `https://example.com/${"unbroken-segment-".repeat(12)}end`;
+  const reportId = "rep-long-1";
+  const feedbackId = "fb-long-1";
+
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.route("**/api/admin/v1/reports?**", (route) =>
+    route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify([
+        {
+          id: reportId,
+          communityId: "one",
+          communityHost: longHost,
+          reporterPubkey: "21".repeat(32),
+          targetKind: "event",
+          target: "12".repeat(32),
+          reportType: "spam",
+          status: "open",
+          createdAt: "2026-07-17T17:30:00Z",
+        },
+      ]),
+    }),
+  );
+  await page.route(`**/api/admin/v1/reports/${reportId}`, (route) =>
+    route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({
+        id: reportId,
+        communityId: "one",
+        communityHost: longHost,
+        reporterPubkey: "21".repeat(32),
+        targetKind: "event",
+        target: "12".repeat(32),
+        reportType: "spam",
+        status: "open",
+        note: longMessage,
+        createdAt: "2026-07-17T17:30:00Z",
+        message: {
+          authorPubkey: "31".repeat(32),
+          content: longMessage,
+          createdAt: "2026-07-17T17:25:00Z",
+          deletedAt: null,
+        },
+      }),
+    }),
+  );
+  await page.route("**/api/admin/v1/feedback", (route) =>
+    route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify([
+        {
+          id: feedbackId,
+          communityId: "one",
+          communityHost: longHost,
+          submitterPubkey: "21".repeat(32),
+          category: "bug",
+          bodySummary: longMessage,
+          receivedAt: "2026-07-17T17:30:00Z",
+        },
+      ]),
+    }),
+  );
+  await page.route(`**/api/admin/v1/feedback/${feedbackId}`, (route) =>
+    route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({
+        id: feedbackId,
+        communityId: "one",
+        communityHost: longHost,
+        eventId: "31".repeat(32),
+        submitterPubkey: "21".repeat(32),
+        category: "bug",
+        body: longMessage,
+        tags: [],
+        eventCreatedAt: "2026-07-17T17:25:00Z",
+        receivedAt: "2026-07-17T17:30:00Z",
+      }),
+    }),
+  );
+
+  for (const path of [
+    "/reports",
+    `/reports/${reportId}`,
+    "/feedback",
+    `/feedback/${feedbackId}`,
+  ]) {
+    await page.goto(path);
+    await expect(
+      page.locator("article").getByText(longHost).first(),
+    ).toBeVisible();
+    const fits = await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth,
+    );
+    expect(fits, `Horizontal overflow on ${path}`).toBe(true);
+  }
+});
+
+test("dark mode meets WCAG AA contrast for headings, muted labels, and error states", async ({
+  page,
+}) => {
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.route("**/api/admin/v1/feedback", (route) =>
+    route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify([
+        {
+          id: "fb-dark",
+          communityId: "one",
+          communityHost: "design.buzz.xyz",
+          submitterPubkey: "21".repeat(32),
+          category: "bug",
+          bodySummary: "Dark mode contrast verification",
+          receivedAt: "2026-07-17T17:30:00Z",
+        },
+      ]),
+    }),
+  );
+
+  await page.goto("/feedback");
+  await expect(page.getByText("Dark mode contrast verification")).toBeVisible();
+
+  expect(await measureContrast(page, "h1")).toBeGreaterThanOrEqual(4.5);
+  expect(
+    await measureContrast(page, ".record-primary strong"),
+  ).toBeGreaterThanOrEqual(4.5);
+  expect(
+    await measureContrast(page, ".record-date span"),
+  ).toBeGreaterThanOrEqual(4.5);
+  expect(await measureContrast(page, ".result-count")).toBeGreaterThanOrEqual(
+    4.5,
+  );
+
+  await page.route("**/api/admin/v1/reports?**", (route) =>
+    route.fulfill({
+      status: 403,
+      contentType: "application/json",
+      body: JSON.stringify({
+        error: { code: "forbidden", message: "request is not authorized" },
+      }),
+    }),
+  );
+  await page.goto("/reports");
+  await expect(
+    page.getByRole("heading", { name: "Access denied" }),
+  ).toBeVisible();
+  expect(await measureContrast(page, ".state.error p")).toBeGreaterThanOrEqual(
+    4.5,
+  );
+});
