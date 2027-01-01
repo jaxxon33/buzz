@@ -17,19 +17,19 @@ export function RepoListItem({
   return (
     <div className="py-6 text-black dark:text-white">
       {/* Row 1: Name + badge */}
-      <div className="flex items-center gap-2">
-        <BookMarked className="h-4 w-4 shrink-0 text-black/50 dark:text-white/50" />
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <BookMarked className="h-4 w-4 shrink-0 text-black/65 dark:text-white/70" />
         <Link
           to="/repos/$repoId"
           params={{ repoId: repo.id }}
           search={preview ? { preview: "repositories" } : undefined}
-          className="text-lg font-semibold text-black underline-offset-4 hover:text-black/70 hover:underline dark:text-white dark:hover:text-white/70"
+          className="min-w-0 break-words text-lg font-semibold text-black underline-offset-4 hover:text-black/70 hover:underline focus-visible:rounded-xs focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-black focus-visible:ring-offset-2 focus-visible:ring-offset-[#F3F3F3] dark:text-white dark:hover:text-white/75 dark:focus-visible:ring-white dark:focus-visible:ring-offset-[#171717]"
         >
           {repo.name}
         </Link>
         <Badge
           variant="outline"
-          className="ml-1 border-black/15 text-black/60 dark:border-white/15 dark:text-white/60"
+          className="shrink-0 border-black/20 text-black/70 dark:border-white/25 dark:text-white/75"
         >
           Public
         </Badge>
@@ -37,20 +37,26 @@ export function RepoListItem({
 
       {/* Row 2: Description */}
       {repo.description && (
-        <p className="mt-1 line-clamp-2 text-sm text-black/60 dark:text-white/60">
+        <p className="mt-1 line-clamp-2 break-words text-sm text-black/70 dark:text-white/75">
           {repo.description}
         </p>
       )}
 
       {/* Row 3: Metadata */}
-      <div className="mt-2 flex items-center gap-4 text-xs text-black/50 dark:text-white/50">
+      <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-black/70 dark:text-white/75">
         <Tooltip>
           <TooltipTrigger asChild>
-            <span className="cursor-default font-mono">
+            <button
+              type="button"
+              aria-label={`Repository owner ${repo.owner}`}
+              className="cursor-default rounded-xs font-mono hover:text-black focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-black focus-visible:ring-offset-2 focus-visible:ring-offset-[#F3F3F3] dark:hover:text-white dark:focus-visible:ring-white dark:focus-visible:ring-offset-[#171717]"
+            >
               {truncatePubkey(repo.owner)}
-            </span>
+            </button>
           </TooltipTrigger>
-          <TooltipContent>{repo.owner}</TooltipContent>
+          <TooltipContent>
+            <span className="font-mono text-xs break-all">{repo.owner}</span>
+          </TooltipContent>
         </Tooltip>
         <span>Updated {relativeTime(repo.createdAt)}</span>
       </div>

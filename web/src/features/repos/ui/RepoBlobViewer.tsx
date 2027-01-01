@@ -65,7 +65,7 @@ function CopyTextButton({ content }: { content: string }) {
     <Button
       variant="outline"
       size="sm"
-      className="border-black/10 bg-white text-black hover:bg-black/5 dark:border-white/10 dark:bg-white/5 dark:text-white dark:hover:bg-white/10"
+      className="border-black/15 bg-white text-black hover:bg-black/5 focus-visible:ring-2 focus-visible:ring-black dark:border-white/20 dark:bg-white/5 dark:text-white dark:hover:bg-white/10 dark:focus-visible:ring-white"
       onClick={async () => {
         try {
           await navigator.clipboard.writeText(content);
@@ -99,7 +99,7 @@ function DownloadButton({
       asChild
       variant="outline"
       size="sm"
-      className="border-black/10 bg-white text-black hover:bg-black/5 dark:border-white/10 dark:bg-white/5 dark:text-white dark:hover:bg-white/10"
+      className="border-black/15 bg-white text-black hover:bg-black/5 focus-visible:ring-2 focus-visible:ring-black dark:border-white/20 dark:bg-white/5 dark:text-white dark:hover:bg-white/10 dark:focus-visible:ring-white"
     >
       <a href={url} download={filename}>
         <Download className="h-4 w-4" />
@@ -114,7 +114,7 @@ function TextView({ content }: { content: string }) {
   // keyed children for an immutable text dump; not worth the linter dance for
   // v1. The browser handles wrapping/scrolling via `<pre>`.
   return (
-    <pre className="overflow-auto whitespace-pre rounded-lg border border-black/10 bg-white/50 p-4 font-mono text-sm leading-6 text-black dark:border-white/10 dark:bg-white/5 dark:text-white">
+    <pre className="overflow-x-auto whitespace-pre rounded-lg border border-black/10 bg-white/50 p-4 font-mono text-sm leading-6 text-black dark:border-white/10 dark:bg-white/5 dark:text-white">
       {content}
     </pre>
   );
@@ -181,7 +181,7 @@ function ViewerBody({
       return <TextView content={view.content} />;
     case "markdown":
       return (
-        <div className="prose prose-sm dark:prose-invert max-w-none rounded-lg border border-black/10 bg-white/50 p-4 dark:border-white/10 dark:bg-white/5">
+        <div className="prose prose-sm dark:prose-invert max-w-none overflow-x-auto break-words rounded-lg border border-black/10 bg-white/50 p-4 dark:border-white/10 dark:bg-white/5">
           <Markdown remarkPlugins={[remarkGfm]}>{view.content}</Markdown>
         </div>
       );
@@ -203,14 +203,14 @@ function ViewerBody({
       );
     case "binary":
       return (
-        <div className="rounded-lg border border-black/10 bg-white/50 p-6 text-sm text-black/60 dark:border-white/10 dark:bg-white/5 dark:text-white/60">
+        <div className="rounded-lg border border-black/10 bg-white/50 p-6 text-sm text-black/70 dark:border-white/10 dark:bg-white/5 dark:text-white/75">
           Binary file — {formatBytes(view.sizeBytes)}. Use the Download button
           above to save it.
         </div>
       );
     case "too-large":
       return (
-        <div className="rounded-lg border border-black/10 bg-white/50 p-6 text-sm text-black/60 dark:border-white/10 dark:bg-white/5 dark:text-white/60">
+        <div className="rounded-lg border border-black/10 bg-white/50 p-6 text-sm text-black/70 dark:border-white/10 dark:bg-white/5 dark:text-white/75">
           File is {formatBytes(view.sizeBytes)}, over the{" "}
           {formatBytes(view.limitBytes)} preview limit. Use the Download button
           above to save it.
@@ -263,7 +263,10 @@ export function RepoBlobPage() {
     return (
       <div className="flex-1 bg-[#F3F3F3] px-4 py-8 text-black dark:bg-[#171717] dark:text-white">
         <BackLink repoId={repoId} preview={showMockBlob} />
-        <p className="mt-4 text-sm text-destructive">
+        <p
+          role="alert"
+          className="mt-4 break-words text-sm text-red-700 dark:text-red-300"
+        >
           Failed to load repository: {ctxError.message}
         </p>
       </div>
@@ -274,10 +277,14 @@ export function RepoBlobPage() {
     <div className="flex-1 bg-[#F3F3F3] px-4 py-8 text-black dark:bg-[#171717] dark:text-white">
       <BackLink repoId={repoId} preview={showMockBlob} />
 
-      <div className="mt-4 flex flex-wrap items-center gap-3">
-        <FileText className="h-4 w-4 text-black/50 dark:text-white/50" />
-        <h1 className="min-w-0 truncate font-mono text-sm">{filepath}</h1>
-        <div className="ml-auto flex items-center gap-2">
+      <div className="mt-4 flex min-w-0 flex-wrap items-center justify-between gap-3">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <FileText className="h-4 w-4 shrink-0 text-black/65 dark:text-white/70" />
+          <h1 className="min-w-0 truncate font-mono text-sm" title={filepath}>
+            {filepath}
+          </h1>
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
           {view &&
             (view.kind === "text" ||
               view.kind === "markdown" ||
@@ -288,7 +295,7 @@ export function RepoBlobPage() {
             <Button
               variant={running ? "secondary" : "default"}
               size="sm"
-              className="bg-black text-white hover:bg-black/90 dark:bg-white dark:text-black dark:hover:bg-white/90"
+              className="bg-black text-white hover:bg-black/90 focus-visible:ring-2 focus-visible:ring-black dark:bg-white dark:text-black dark:hover:bg-white/90 dark:focus-visible:ring-white"
               onClick={() => setRunning((r) => !r)}
             >
               <Play className="h-4 w-4" />
@@ -314,9 +321,14 @@ export function RepoBlobPage() {
 
       <div className="mt-6">
         {ctxLoading || isLoading ? (
-          <div className="h-32 animate-pulse rounded-lg bg-black/10 dark:bg-white/10" />
+          <div role="status" aria-busy="true" aria-label="Loading file">
+            <div className="h-32 animate-pulse rounded-lg bg-black/10 dark:bg-white/10" />
+          </div>
         ) : error ? (
-          <p className="text-sm text-destructive">
+          <p
+            role="alert"
+            className="break-words text-sm text-red-700 dark:text-red-300"
+          >
             Failed to load file: {(error as Error).message}
           </p>
         ) : view ? (
@@ -337,7 +349,7 @@ function BackLink({ repoId, preview }: { repoId: string; preview: boolean }) {
       to="/repos/$repoId"
       params={{ repoId }}
       search={preview ? { preview: "repositories" } : undefined}
-      className="inline-flex items-center gap-1 text-sm text-black/60 hover:text-black dark:text-white/60 dark:hover:text-white"
+      className="inline-flex items-center gap-1 rounded-xs text-sm text-black/70 hover:text-black focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-black focus-visible:ring-offset-2 focus-visible:ring-offset-[#F3F3F3] dark:text-white/75 dark:hover:text-white dark:focus-visible:ring-white dark:focus-visible:ring-offset-[#171717]"
     >
       <ArrowLeft className="h-4 w-4" />
       Back to repository
